@@ -2,7 +2,7 @@
 
 - [X] Add support for geo3D drawing in all the code
 - [X] Add code for dividing events for the connectivity and hyperscanning modules
-- [ ] Add Mixed Effects modules for connectvitiy and hyperscanning
+- [X] Add Mixed Effects modules for connectvitiy and hyperscanning
 - [ ] Add pipeline modules to remove within type and subject connectivity from the hyperscanning (currently can do from command like with Connectivity methods)
 - [X] Add visualization of conenctivity in the NIRSviewIR GUI
 - [X] Fix the T-test for stats in the NIRSviewIR GUI (shows the opposite of requested)
@@ -45,6 +45,9 @@
 - [X] Data Quality GUI with export for PDF and HTML (including code to do so directly from a BIDS folder)
 - [X] Fix the PCA motion correction module
 - [X] Error in BIDS reading back demographics information
+- [ ] Remove double plotting in notebooks for ROC 
+- [ ] ROC model.draw() should only plot once if only one condition in simulations
+- [X] Add AUC info to ROC.draw() curves 
 
 ## Notebook examples to add
 

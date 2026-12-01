@@ -114,7 +114,6 @@ class _ConnectivityROC:
         ])
         self.pipeline_args = {
             "Fs": 2,
-            "AR": 18,
             "robust": True,
             "verbose": False,
         }

@@ -100,6 +100,22 @@ def _warn_no_short_separation():
                   "the connectivity is computed on the uncorrected data.", stacklevel=3)
 
 
+def _resolve_ar_order(requested, *data):
+    """Resolve the automatic order from the effective common sampling rate."""
+    if requested is not None:
+        return requested
+
+    sample_rates = []
+    for recording in data:
+        time = np.asarray(recording.time.values, dtype=float)
+        intervals = np.diff(time)
+        intervals = intervals[np.isfinite(intervals) & (intervals > 0)]
+        if not len(intervals):
+            raise ValueError("Cannot infer the AR order: time must contain increasing samples.")
+        sample_rates.append(1.0 / float(np.median(intervals)))
+    return int(round(8.0 * min(sample_rates)))
+
+
 def _same_stim(a, b):
     cols = ['onset', 'duration', 'trial_type']
     if a is None or b is None or len(a) == 0 or len(b) == 0:
@@ -133,9 +149,9 @@ class resting_state_connectivity(cedalion_module):
         self.advanced_module = False
         self._cite = "Santosa, Hendrik, et al. 'Characterization and correction of the false-discovery rates in resting state connectivity using functional near-infrared spectroscopy.' Journal of biomedical optics 22.5 (2017): 055002-055002."  # noqa: E501
         self.options = OptionsDict({
-            'AR': NumericOption(18, minimum=0, integer_only=True,
+            'AR': NumericOption(None, minimum=0, integer_only=True, allow_none=True,
                                 description='AR model order',
-                                help='Use this AR model order for the connectivity computation (AR(0) skips this step ).'),  # noqa: E501
+                                help='By default, use a maximum order of 8 times the data sampling rate. Set an explicit order to override it; AR(0) skips filtering.'),  # noqa: E501
             'robust': BooleanOption(True,
                                     description='Robust estimator',
                                     help='If True, a robust version of correlation will be used.'),
@@ -177,7 +193,9 @@ class resting_state_connectivity(cedalion_module):
 
             df = compute_connectivity(rec[tmpName or inputName].copy(),
                                       robust=self.options['robust'],
-                                      AR=self.options['AR'],
+                                      AR=_resolve_ar_order(
+                                          self.options['AR'], rec[tmpName or inputName]
+                                      ),
                                       windows=windows)
 
             if tmpName is not None:
@@ -234,11 +252,16 @@ class hyperscanning(cedalion_module):
         self.options = OptionsDict(
             {
                 'AR': NumericOption(
-                    18,
+                    None,
                     minimum=0,
                     integer_only=True,
+                    allow_none=True,
                     description='AR model order',
-                    help='Use this AR model order for the connectivity computation (AR(0) skips this step ).'),
+                    help=(
+                        'By default, use a maximum order of 8 times the data sampling rate. '
+                        'Set an explicit order to override it; AR(0) skips filtering.'
+                    ),
+                ),
                 'robust': BooleanOption(
                     True,
                     description='Robust estimator',
@@ -383,7 +406,7 @@ class hyperscanning(cedalion_module):
                 df = compute_hyperscanning(
                     dyad,
                     robust=self.options['robust'],
-                    AR=self.options['AR'],
+                    AR=_resolve_ar_order(self.options['AR'], *dyad.values()),
                     windows=windows,
                     unordered=(
                         self.options['symmetric']

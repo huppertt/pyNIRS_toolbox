@@ -296,7 +296,11 @@ class ChannelROC:
                 truth = rows['Truth'].to_numpy(dtype=bool)
                 if truth.any() and not truth.all():
                     tpr, fpr, _ = self._roc_values(truth, rows['P'].to_numpy())
-                    ax_roc.plot(np.r_[0, fpr], np.r_[0, tpr], color=colors[ty], label=ty)
+                    roc_auc = float(np.trapezoid(np.r_[0, tpr], np.r_[0, fpr]))
+                    ax_roc.plot(
+                        np.r_[0, fpr], np.r_[0, tpr], color=colors[ty],
+                        label=f'{ty} (AUC={roc_auc:.3f})',
+                    )
                     has_roc = True
             ax_roc.plot([0, 1], [0, 1], ':', color='0.6')
             ax_roc.set(xlim=(0, 1), ylim=(0, 1.02), xlabel='False Positive Rate',

@@ -8,8 +8,9 @@ import itertools
 import warnings
 from collections import OrderedDict
 
-from cedalion.math.ar_model import ar_filter
 from scipy import stats
+
+from pyBrainAnalyzIR.math.innovations import innovations
 
 REST_CONDITION = 'rest'
 # |Fisher Z| is capped here (tanh(6) ~ 1) so that R = +/-1 does not give infinities
@@ -40,6 +41,23 @@ def _r_pvalue(r, dfe):
     with np.errstate(divide='ignore', invalid='ignore'):
         tstat = r * np.sqrt(dfe / (1 - r ** 2))
     return 2 * stats.t.sf(np.abs(tstat), dfe)
+
+
+def _ar_filter(data, pmax):
+    """Apply the global-BIC AR innovations filter and preserve xarray units."""
+    data = data.transpose('time', 'channel', 'wavelength' if hasattr(data, 'wavelength') else 'chromo')
+    shape = data.shape
+    values = data.data
+    if isinstance(values, pint.Quantity):
+        values = values.magnitude
+    filtered, _ = innovations(np.asarray(values).reshape(shape[0], -1), pmax)
+    data2 = data.copy()
+    filtered = filtered.reshape(shape)
+    if isinstance(data2.data, pint.Quantity):
+        data2.pint.magnitude[...] = filtered
+    else:
+        data2.data[...] = filtered
+    return data2
 
 
 def event_windows(stim, t_start, t_end, min_event_duration=30.0, ignore=10.0, include_rest=True):
@@ -143,7 +161,8 @@ def compute_connectivity(data, robust=True, AR=None, windows=None):
     Args:
         data: the time series.
         robust: use the robust correlation estimator.
-        AR: AR model order used to pre-whiten the data (0 / None skips the whitening).
+        AR: maximum AR order for pre-whitening; the global BIC minimum is selected.
+            ``0`` / ``None`` skips whitening.
         windows: optional OrderedDict ``condition -> [(t0, t1), ...]`` (see :func:`event_windows`).
             If given, the connectivity is computed separately for each condition; otherwise a
             single ``'rest'`` condition over the whole recording is returned.
@@ -163,7 +182,7 @@ def compute_connectivity(data, robust=True, AR=None, windows=None):
     data = data - data.mean("time")
 
     if AR is not None and AR > 0:
-        data = ar_filter(data, pmax=AR)
+        data = _ar_filter(data, pmax=AR)
         # d.pint.dequalify()
 
     shp = data.shape
@@ -256,7 +275,7 @@ def compute_hyperscanning(datadictionary, robust=True, AR=None, windows=None, un
         data = data.pint.interp(time=tall, method='linear')
 
         if AR is not None and AR > 0:
-            data = ar_filter(data, pmax=AR)
+            data = _ar_filter(data, pmax=AR)
 
         shp = data.shape
         nchan = shp[1]

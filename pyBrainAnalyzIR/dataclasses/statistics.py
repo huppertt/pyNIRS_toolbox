@@ -611,6 +611,7 @@ class Statistics:
                                     },
                                   dims=['indices']
                                   )
+        return self
 
     def draw(self, vartype='tstat', vrange=None, thresh='p<0.05', condnames=None, types=None,
              fdr_correct_full=True, plot_on_scalp=True):

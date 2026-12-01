@@ -4,6 +4,7 @@ import pickle
 from types import SimpleNamespace
 
 import numpy as np
+import pandas as pd
 import pytest
 import xarray as xr
 from scipy.linalg import block_diag
@@ -71,6 +72,16 @@ def test_already_valid_joint_matrix_is_unchanged():
     assert info["shrinkage"] == 0
 
 
+def test_roundoff_asymmetry_in_marginal_block_is_symmetrized():
+    block = np.array([[2., .3], [.3 + 1e-14, 1.]])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        repaired, info = regularize_joint_covariance(block, [block])
+    assert not caught
+    np.testing.assert_allclose(repaired, (block + block.T) / 2, atol=1e-14)
+    assert info["unavailable_blocks"] == []
+
+
 def test_units_and_signal_permutation_equivariance():
     raw = np.array([[2., 4., -3.], [4., 3., 1.], [-3., 1., 5.]])
     blocks = [raw[i:i + 1, i:i + 1] for i in range(3)]
@@ -132,11 +143,16 @@ def test_ar_irls_statistics_preserves_legacy_blocks_and_inference(masked):
     legacy = _ar_irls_joint_covariance(list(results.values.ravel()))
     for index, result in enumerate(results.values.ravel()):
         block = stats.covariance.values[index * 3:index * 3 + 3, index * 3:index * 3 + 3]
-        np.testing.assert_array_equal(block, legacy[index * 3:index * 3 + 3, index * 3:index * 3 + 3])
+        np.testing.assert_allclose(
+            block, legacy[index * 3:index * 3 + 3, index * 3:index * 3 + 3],
+            rtol=1e-12, atol=1e-18,
+        )
     assert stats.covariance.attrs["marginal_source"] == "legacy_ar_irls_joint_diagonal_blocks"
     baseline = stats.copy()
     baseline.covariance.values[:] = legacy
-    np.testing.assert_array_equal(stats.table(), baseline.table())
+    pd.testing.assert_frame_equal(
+        stats.table(), baseline.table(), check_exact=False, rtol=1e-12, atol=1e-15
+    )
     np.testing.assert_array_equal(stats.betas, np.concatenate([r.params for r in results.values.ravel()]))
     assert np.linalg.eigvalsh(stats.covariance)[0] > 0
     assert stats.covariance.attrs["method"] == "marginal_block_dykstra_shrinkage_v1"
@@ -145,7 +161,9 @@ def test_ar_irls_statistics_preserves_legacy_blocks_and_inference(masked):
     assert np.isfinite(stats.table()["Q-values"]).all()
     stats.ttest(["HRF A-HRF B"])
     baseline.ttest(["HRF A-HRF B"])
-    np.testing.assert_array_equal(stats.table(), baseline.table())
+    pd.testing.assert_frame_equal(
+        stats.table(), baseline.table(), check_exact=False, rtol=1e-12, atol=1e-15
+    )
     assert np.linalg.eigvalsh(stats.covariance)[0] > 0
     assert stats.covariance.attrs == restored.covariance.attrs
 

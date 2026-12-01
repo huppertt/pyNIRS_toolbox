@@ -1,5 +1,8 @@
 """Simulation and ROC tests for zero-lag connectivity and hyperscanning."""
+from itertools import count
+
 import numpy as np
+import pandas as pd
 import pytest
 
 pytest.importorskip("cedalion")
@@ -123,6 +126,51 @@ def test_connectivity_roc_scores_labeled_edges(model, module, args, truth_column
     assert type1_curve["Empirical type-I error"].between(0, 1).all()
     assert (type1_curve["Null tests"] > 0).all()
     assert roc.draw_type1_error() is not None
+
+
+def test_connectivity_roc_scores_stationary_task_and_rest_separately():
+    stim = pd.DataFrame({
+        "onset": [30.0, 270.0, 510.0, 750.0],
+        "duration": [120.0] * 4,
+        "trial_type": ["task"] * 4,
+    })
+    seeds = count(905)
+
+    def simulate_with_task_blocks(**kwargs):
+        data, truth = simdataset_connectivity(
+            **kwargs, random_seed=next(seeds)
+        )
+        for recording in data.dataset:
+            recording.stim = stim.copy()
+        return data, truth
+
+    roc = ROC_connectivity()
+    roc.data_simulation_function = simulate_with_task_blocks
+    roc.data_simulation_args = {
+        "num_files": 1,
+        "t": np.arange(0.0, 960.0, 0.5),
+        "sigma": 0,
+        "snr": 3,
+        "pmax": 10,
+        "warped": True,
+    }
+    roc.pipeline_args.update({
+        "AR": 30,
+        "robust": False,
+        "short_separation_correction": False,
+        "divide_events": True,
+    })
+    roc.run(2)
+
+    table = roc.roc_table()
+    summary = roc.summary()
+    assert set(table.Condition) == {"task", "rest"}
+    assert table.groupby("Condition").Iteration.nunique().to_dict() == {
+        "rest": 2,
+        "task": 2,
+    }
+    assert table.groupby("Condition").Truth.sum().gt(0).all()
+    assert summary.AUC.gt(0.9).all()
 
 
 @pytest.mark.parametrize(

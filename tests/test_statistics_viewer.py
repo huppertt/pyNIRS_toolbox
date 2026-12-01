@@ -308,7 +308,9 @@ def test_group_display_contrast_does_not_show_unrelated_fit(small_dataset):
     job = MixedEffects()
     job.options["robust"] = False
     stats = job.run(small_dataset)["groupstats"]
-    stats.ttest(["Condition[HRF A]-Condition[HRF B]"], names=["A minus B"])
+    assert stats.ttest(
+        ["Condition[HRF A]-Condition[HRF B]"], names=["A minus B"]
+    ) is stats
     window = StatisticsViewer(stats)
     assert len(window._channel_artists) == 2
     assert "display contrasts are unavailable" in window.fit_text.text()

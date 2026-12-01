@@ -43,8 +43,12 @@ def regularize_joint_covariance(candidate, marginal_blocks):
         symmetric = (block + block.T) / 2
         eigenvalues, vectors = np.linalg.eigh(symmetric)
         tolerance = np.finfo(float).eps * len(block) * max(np.max(np.abs(eigenvalues)), 1e-300)
-        if not np.allclose(block, block.T, rtol=1e-10, atol=tolerance) or eigenvalues[0] <= tolerance:
+        asymmetry = np.linalg.norm(block - block.T, "fro") / max(
+            np.linalg.norm(block, "fro"), 1e-300
+        )
+        if asymmetry > 1e-10 or eigenvalues[0] <= tolerance:
             continue
+        blocks[index] = symmetric
         start = len(selected)
         selected.extend(range(offsets[index], offsets[index + 1]))
         slices.append(slice(start, len(selected)))
