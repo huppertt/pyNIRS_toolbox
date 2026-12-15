@@ -40,13 +40,14 @@ def _dataset() -> DataSet:
 def test_bids_info_menu_is_between_file_and_validate():
     window = StimulusManagerWindow(_dataset())
     menu_bar = window.findChild(QMenuBar)
+    actions = menu_bar.actions()
 
-    assert [action.text() for action in menu_bar.actions()] == [
+    assert [action.text() for action in actions] == [
         "File",
         "Bids Info",
         "Validate",
     ]
-    assert [action.text() for action in menu_bar.actions()[1].menu().actions()] == [
+    assert [action.text() for action in actions[1].menu().actions()] == [
         "Add Descriptions",
     ]
 

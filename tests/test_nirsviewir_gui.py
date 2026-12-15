@@ -428,8 +428,9 @@ def test_file_menu_actions_are_flat():
 def test_edit_data_menu_puts_bids_information_first():
     window = nirsview.NIRSviewIRWindow(DataSet([Recording()]))
     menu_bar = window.findChild(QMenuBar)
+    actions = menu_bar.actions()
     edit_data_menu = next(
-        action.menu() for action in menu_bar.actions()
+        action.menu() for action in actions
         if action.text() == "Edit Data"
     )
 
@@ -438,7 +439,7 @@ def test_edit_data_menu_puts_bids_information_first():
         "Edit Demographics",
         "Edit Stimulus Timing",
     ]
-    review_menu = next(action.menu() for action in menu_bar.actions()
+    review_menu = next(action.menu() for action in actions
                        if action.text() == "Data Review")
     assert [action.text() for action in review_menu.actions()] == [
         "Data Quality Manager", "Edit Data Quality Mask",

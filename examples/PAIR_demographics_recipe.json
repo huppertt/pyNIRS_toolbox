@@ -1,0 +1,101 @@
+{
+  "type": "demographics_rules",
+  "version": 1,
+  "name": "PAIR study demographics",
+  "description": "Demographics from the PAIR study folder and file names",
+  "rules": [
+    {
+      "name": "Baby or mother (from the file name)",
+      "if": {
+        "check": "FILENAME",
+        "contains": "baby"
+      },
+      "then": {
+        "set": "DEMOGRAPHICS['relationship']",
+        "to": "baby"
+      },
+      "else": {
+        "set": "DEMOGRAPHICS['relationship']",
+        "to": "mother"
+      }
+    },
+    {
+      "name": "Visit (from the folder name)",
+      "if": {
+        "check": "FOLDER",
+        "contains": "v1"
+      },
+      "then": {
+        "set": "DEMOGRAPHICS['visit']",
+        "to": "v1"
+      },
+      "else if": [
+        {
+          "if": {
+            "check": "FOLDER",
+            "contains": "v2"
+          },
+          "then": {
+            "set": "DEMOGRAPHICS['visit']",
+            "to": "v2"
+          }
+        },
+        {
+          "if": {
+            "check": "FOLDER",
+            "contains": "v3"
+          },
+          "then": {
+            "set": "DEMOGRAPHICS['visit']",
+            "to": "v3"
+          }
+        }
+      ],
+      "else": {
+        "set": "DEMOGRAPHICS['visit']",
+        "to": "unknown"
+      }
+    },
+    {
+      "split": "FILENAME",
+      "pattern": "{PAIR}-pair-{VISIT}-{RELATIONSHIP}_{SCAN}.snirf",
+      "into": "VARIABLE"
+    },
+    {
+      "set": "DEMOGRAPHICS['pair']",
+      "from": "VARIABLE['PAIR']"
+    },
+    {
+      "set": "DEMOGRAPHICS['scan']",
+      "from": "VARIABLE['SCAN']"
+    },
+    {
+      "if": {
+        "check": "DEMOGRAPHICS['relationship']",
+        "matches": "baby"
+      },
+      "then": {
+        "set": "DEMOGRAPHICS['age']",
+        "to": 0.5
+      },
+      "else": {
+        "set": "DEMOGRAPHICS['age']",
+        "to": 30
+      }
+    },
+    {
+      "if": {
+        "check": "DEMOGRAPHICS['age']",
+        "less than": 18
+      },
+      "then": {
+        "set": "DEMOGRAPHICS['type']",
+        "to": "child"
+      },
+      "else": {
+        "set": "DEMOGRAPHICS['type']",
+        "to": "adult"
+      }
+    }
+  ]
+}

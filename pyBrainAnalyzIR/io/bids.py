@@ -1286,6 +1286,57 @@ def write_bids_dataset_description(path: str | Path, description: dict):
         json.dump(description, f, indent=4)
 
 
+BIDS_NIRS_DEFAULT_FIELDS: dict[str, tuple[str, Any]] = {
+    'Manufacturer': (
+        'The manufacturer of the device used for data      acquisition', 'n/a'),
+    'ManufacturersModelName': (
+        'The model name of the device used for data acquisition.', 'n/a'),
+    'SoftwareVersions': (
+        'The software versions of the device used for data acquisition', 'n/a'),
+    'DeviceSerialNumber': (
+        'The serial number of the device used for data acquisition.', 'n/a'),
+    'HardwareFilters': ('The hardware filters used in the device.', 'n/a'),
+    'SourceType': ('The type of source used in the device.', 'n/a'),
+    'DetectorType': ('The type of detector used in the device.', 'n/a'),
+    'InstitutionName': (
+        'The name of the institution where the data was acquired.', 'n/a'),
+    'InstitutionAddress': (
+        'The address of the institution where the data was acquired.', 'n/a'),
+    'InstitutionalDepartmentName': (
+        'The department of the institution where the data was acquired.', 'n/a'),
+    'CapManufacturer': ('The manufacturer of the cap used in the study.', 'n/a'),
+    'CapManufacturersModelName': (
+        'The model name of the cap used in the study.', 'n/a'),
+    'HeadCircumference': (
+        'The head circumference of the subject.', units.centimeter),
+    'SubjectArtefactDescription': (
+        'Description of any artefacts related to the subject.', 'n/a'),
+    'TaskDescription': ('Description of the task performed by the subject.', 'n/a'),
+    'Instructions': ('Instructions given to the subject.', 'n/a'),
+    'CogPOID': ('The CogPO ID associated with the task.', 'n/a'),
+    'NIRSPlacementScheme': ('The NIRS placement scheme used.', 'n/a'),
+    'RecordingDuration': ('The duration of the recording.', units.seconds),
+    'SamplingFrequency': ('The sampling frequency of the recording.', units.hertz),
+    'NIRSChannelCount': ('The number of NIRS channels.', 'n/a'),
+    'NIRSSourceOptodeCount': ('The number of NIRS source optodes.', 'n/a'),
+    'NIRSDetectorOptodeCount': ('The number of NIRS detector optodes.', 'n/a'),
+    'ShortChannelCount': ('The number of short channels.', 'n/a'),
+}
+"""BIDS-NIRS recording fields added by :func:`add_missing_bids_to_metadata`.
+
+Maps each field to ``(description, units)``; ``units`` is ``'n/a'`` when the
+value is unitless.
+"""
+
+#: Fields that belong in a recording's ``*_nirs.json`` sidecar.
+BIDS_NIRS_JSON_FIELDS = frozenset({
+    *BIDS_NIRS_DEFAULT_FIELDS,
+    'TaskName', 'CogAtlasID', 'SoftwareFilters', 'PowerLineFrequency',
+    'DCOffsetCorrection', 'ACCELChannelCount', 'GYROChannelCount',
+    'MAGNChannelCount',
+})
+
+
 def add_missing_bids_to_metadata(data, intype='amp'):
     """Add missing BIDS metadata to the existing metadata dictionary.
 
@@ -1303,139 +1354,33 @@ def add_missing_bids_to_metadata(data, intype='amp'):
             add_missing_bids_to_metadata(r, intype=intype)
         return
     else:
+        computed = {
+            'RecordingDuration': (data[intype].time[-1] - data[intype].time[0]).values,
+            'SamplingFrequency': 1 / (data[intype].time[1] - data[intype].time[0]).values,
+            'NIRSChannelCount': (
+                len(data[intype].channel)
+                * len(data[intype].wavelength)
+            ),
+            'NIRSSourceOptodeCount': sum((data.geo2d.type == PointType(1).SOURCE).values),
+            'NIRSDetectorOptodeCount': sum((data.geo2d.type == PointType(1).DETECTOR).values),
+            'ShortChannelCount': sum(
+                (
+                    xrutils.norm(
+                        data.geo3d.loc[data[intype].source]
+                        - data.geo3d.loc[data[intype].detector],
+                        data.geo3d.points.crs,
+                    )
+                    < units.millimeter * 15
+                ).values
+            ),
+        }
         defaults = {
-            'Manufacturer': {
-                'value': 'n/a',
-                'description': 'The manufacturer of the device used for data      acquisition',
-                'units': 'n/a',
-            },
-            'ManufacturersModelName': {
-                'value': 'n/a',
-                'description': 'The model name of the device used for data acquisition.',
-                'units': 'n/a',
-            },
-            'SoftwareVersions': {
-                'value': 'n/a',
-                'description': 'The software versions of the device used for data acquisition',
-                'units': 'n/a',
-            },
-            'DeviceSerialNumber': {
-                'value': 'n/a',
-                'description': 'The serial number of the device used for data acquisition.',
-                'units': 'n/a',
-            },
-            'HardwareFilters': {
-                'value': 'n/a',
-                'description': 'The hardware filters used in the device.',
-                'units': 'n/a',
-            },
-            'SourceType': {
-                'value': 'n/a',
-                'description': 'The type of source used in the device.',
-                'units': 'n/a',
-            },
-            'DetectorType': {
-                'value': 'n/a',
-                'description': 'The type of detector used in the device.',
-                'units': 'n/a',
-            },
-            'InstitutionName': {
-                'value': 'n/a',
-                'description': 'The name of the institution where the data was acquired.',
-                'units': 'n/a',
-            },
-            'InstitutionAddress': {
-                'value': 'n/a',
-                'description': 'The address of the institution where the data was acquired.',
-                'units': 'n/a',
-            },
-            'InstitutionalDepartmentName': {
-                'value': 'n/a',
-                'description': 'The department of the institution where the data was acquired.',
-                'units': 'n/a',
-            },
-            'CapManufacturer': {
-                'value': 'n/a',
-                'description': 'The manufacturer of the cap used in the study.',
-                'units': 'n/a',
-            },
-            'CapManufacturersModelName': {
-                'value': 'n/a',
-                'description': 'The model name of the cap used in the study.',
-                'units': 'n/a',
-            },
-            'HeadCircumference': {
-                'value': 'n/a',
-                'description': 'The head circumference of the subject.',
-                'units': units.centimeter,
-            },
-            'SubjectArtefactDescription': {
-                'value': 'n/a',
-                'description': 'Description of any artefacts related to the subject.',
-                'units': 'n/a',
-            },
-            'TaskDescription': {
-                'value': 'n/a',
-                'description': 'Description of the task performed by the subject.',
-                'units': 'n/a',
-            },
-            'Instructions': {
-                'value': 'n/a',
-                'description': 'Instructions given to the subject.',
-                'units': 'n/a',
-            },
-            'CogPOID': {
-                'value': 'n/a',
-                'description': 'The CogPO ID associated with the task.',
-                'units': 'n/a',
-            },
-            'NIRSPlacementScheme': {
-                'value': 'n/a',
-                'description': 'The NIRS placement scheme used.',
-                'units': 'n/a',
-            },
-            'RecordingDuration': {
-                'value': (data[intype].time[-1] - data[intype].time[0]).values,
-                'description': 'The duration of the recording.',
-                'units': units.seconds,
-            },
-            'SamplingFrequency': {
-                'value': 1 / (data[intype].time[1] - data[intype].time[0]).values,
-                'description': 'The sampling frequency of the recording.',
-                'units': units.hertz,
-            },
-            'NIRSChannelCount': {
-                'value': (
-                    len(data[intype].channel)
-                    * len(data[intype].wavelength)
-                ),
-                'description': 'The number of NIRS channels.',
-                'units': 'n/a',
-            },
-            'NIRSSourceOptodeCount': {
-                'value': sum((data.geo2d.type == PointType(1).SOURCE).values),
-                'description': 'The number of NIRS source optodes.',
-                'units': 'n/a',
-            },
-            'NIRSDetectorOptodeCount': {
-                'value': sum((data.geo2d.type == PointType(1).DETECTOR).values),
-                'description': 'The number of NIRS detector optodes.',
-                'units': 'n/a',
-            },
-            'ShortChannelCount': {
-                'value': sum(
-                    (
-                        xrutils.norm(
-                            data.geo3d.loc[data[intype].source]
-                            - data.geo3d.loc[data[intype].detector],
-                            data.geo3d.points.crs,
-                        )
-                        < units.millimeter * 15
-                    ).values
-                ),
-                'description': 'The number of short channels.',
-                'units': 'n/a',
-            },
+            key: {
+                'value': computed.get(key, 'n/a'),
+                'description': description,
+                'units': unit,
+            }
+            for key, (description, unit) in BIDS_NIRS_DEFAULT_FIELDS.items()
         }
 
         for key, value in defaults.items():

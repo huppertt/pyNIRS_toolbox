@@ -9,3 +9,5 @@ import pyBrainAnalyzIR.pipelines.modules.utilities
 import pyBrainAnalyzIR.pipelines.modules.data_masking
 import pyBrainAnalyzIR.pipelines.modules.roi
 import pyBrainAnalyzIR.pipelines.modules.nonparametric_statistics
+import pyBrainAnalyzIR.pipelines.modules.rules
+from pyBrainAnalyzIR.pipelines.modules.rules import demographics_rules

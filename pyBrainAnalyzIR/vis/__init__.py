@@ -5,6 +5,7 @@ if TYPE_CHECKING:
     from .data_masking_manager import DataMaskingManager
     from .data_quality_manager import DataQualityManager
     from .demographics_manager import DemographicsManager
+    from .dataset_bids_manager import DatasetBidsManager, DatasetImportWindow
     from .registration_manager import RegistrationManager
     from .roi_manager import ROIDefinitionDialog
     from .connectivity_viewer import ConnectivityViewer, view_connectivity
@@ -28,6 +29,9 @@ _EXPORT_MODULES = {
     "view_statistics": "statistics_viewer",
     "ConnectivityViewer": "connectivity_viewer",
     "view_connectivity": "connectivity_viewer",
+    "DatasetBidsManager": "dataset_bids_manager",
+    "DatasetImportWindow": "dataset_bids_manager",
+    "dataset_bids_manager": "dataset_bids_manager",
 }
 
 __all__ = list(_EXPORT_MODULES)
