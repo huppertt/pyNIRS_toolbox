@@ -81,6 +81,9 @@ class ConnectivityViewer(QMainWindow):
                 ).any()
             )
         self._selected_edge = None
+        self._matrix_edge_lookup = {}
+        self.detail_ax = None
+        self.scatter_ax = None
         self._table_frame = pd.DataFrame()
         self._sort_column = None
         self._sort_ascending = True
@@ -608,7 +611,7 @@ class ConnectivityViewer(QMainWindow):
         detector = "D" + detector
         src = positions[labels == source]
         det = positions[labels == detector]
-        if not len(src) or not len(det):
+        if src.size == 0 or det.size == 0:
             return None
         return (src[0, :2] + det[0, :2]) / 2
 
@@ -764,7 +767,7 @@ class ConnectivityViewer(QMainWindow):
         endpoint_names = (str(row.get("Subject_to", "")), str(row.get("Subject_from", "")))
         selected = []
         for endpoint in endpoint_names:
-            if endpoint and demographics is not None and "subject" in demographics:
+            if endpoint and demographics is not None and "subject" in demographics.columns:
                 matches = np.flatnonzero(demographics["subject"].astype(str).to_numpy() == endpoint)
                 selected.append(recordings[int(matches[0])] if len(matches) else recordings[0])
             else:
@@ -818,6 +821,7 @@ class ConnectivityViewer(QMainWindow):
             ax.text(0.5, 0.5, message, ha="center", va="center",
                     transform=ax.transAxes, wrap=True)
             return
+        # pylint: disable-next=unbalanced-tuple-unpacking
         (time_to, values_to, label_to), (time_from, values_from, label_from) = courses
         overlap = (
             (time_to >= np.nanmin(time_from))

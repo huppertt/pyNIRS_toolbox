@@ -16,9 +16,9 @@ def _value(text: str):
     """Accept plain text as well as JSON numbers, booleans and lists."""
     try:
         return json.loads(text)
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as exc:
         if text.lstrip().startswith(("[", "{", '"')):
-            raise rules_helpers.RuleError("Enter valid JSON for a list or quoted value.")
+            raise rules_helpers.RuleError("Enter valid JSON for a list or quoted value.") from exc
         return text
 
 
@@ -153,7 +153,7 @@ class DemographicsRuleBuilder(QWidget):
         self.add_condition()
         layout.addWidget(self.conditions_panel)
         self.add_condition_button = QPushButton("Add AND / OR condition", self)
-        self.add_condition_button.clicked.connect(lambda: self.add_condition())
+        self.add_condition_button.clicked.connect(self.add_condition)
         layout.addWidget(self.add_condition_button)
         self.else_if_button = QPushButton("Add ELSE IF condition", self)
         self.else_if_button.clicked.connect(self.add_else_if)

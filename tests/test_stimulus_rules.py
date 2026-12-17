@@ -2,7 +2,9 @@ import copy
 
 import pytest
 
-from pyBrainAnalyzIR.utils import stimulus_rules as sr
+pytest.importorskip("cedalion")
+
+from pyBrainAnalyzIR.utils import stimulus_rules as sr  # noqa: E402
 
 
 def event(name, onset, duration=0):
@@ -288,8 +290,9 @@ def test_bookends_repeat_chronologically_and_ignore_invalid_duration_candidates(
     assert result.status == "verified"
     assert [(e["onset"], e["duration"]) for e in result.events[len(source):]] == [(0, 10), (40, 10)]
     assert len(source) == 8
-    empty = sr.apply_groups([("scan", [event("other", 0)])],
-                             [sr.RuleGroup(rules=[rule])])[0]
+    empty = sr.apply_groups(
+        [("scan", [event("other", 0)])], [sr.RuleGroup(rules=[rule])]
+    )[0]
     assert empty.status == "verified" and len(empty.events) == 1
 
 

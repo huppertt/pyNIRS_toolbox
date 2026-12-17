@@ -40,22 +40,22 @@ def test_pipeline_replaces_negative_raw_amplitudes_with_nan(
 
     recording, _ = simulated_recording
     recording["amp"] = recording["amp"].copy()
-    original = recording["amp"].values.copy()
-    recording["amp"].values[0, 0, 0] = invalid_amplitude
-    expected = recording["amp"].values.copy()
+    original = recording["amp"].pint.magnitude.copy()
+    recording["amp"].pint.magnitude[0, 0, 0] = invalid_amplitude
+    expected = recording["amp"].pint.magnitude.copy()
     data = DataSet([recording]) if dataset_scope else recording
 
     class CheckAmplitudes(cedalion_module):
         def _runlocal(self, rec):
-            assert np.isnan(recording["amp"].values[0, 0, 0])
+            assert np.isnan(recording["amp"].pint.magnitude[0, 0, 0])
             return rec
 
     output = CheckAmplitudes().run(data)
 
     assert output is data
-    assert np.isnan(recording["amp"].values[0, 0, 0])
+    assert np.isnan(recording["amp"].pint.magnitude[0, 0, 0])
     assert np.array_equal(
-        recording["amp"].values[expected > 0], original[expected > 0]
+        recording["amp"].pint.magnitude[expected > 0], original[expected > 0]
     )
 
 
@@ -64,15 +64,32 @@ def test_tddr_preserves_missing_samples_without_svd_failure(simulated_recording)
 
     recording, _ = simulated_recording
     data = recording["amp"].copy()
-    data.values[0, 0, 0] = np.nan
+    data.pint.magnitude[0, 0, 0] = np.nan
     recording["od"] = data
 
     output = mc.TDDR().run(recording)
 
-    assert np.isnan(output["od"].values[0, 0, 0])
+    assert np.isnan(output["od"].pint.magnitude[0, 0, 0])
     expected_finite = np.ones(data.shape, dtype=bool)
     expected_finite[0, 0, 0] = False
-    assert np.array_equal(np.isfinite(output["od"].values), expected_finite)
+    assert np.array_equal(np.isfinite(output["od"].pint.magnitude), expected_finite)
+
+
+def test_tddr_keeps_missing_samples_in_separately_named_input(simulated_recording):
+    import numpy as np
+
+    recording, _ = simulated_recording
+    data = recording["amp"].copy()
+    data.pint.magnitude[0, 0, 0] = np.nan
+    recording["od"] = data
+    step = mc.TDDR()
+    step.inputName = "od"
+    step.outputName = "corrected"
+
+    step.run(recording)
+
+    assert np.isnan(recording["od"].pint.magnitude[0, 0, 0])
+    assert np.isnan(recording["corrected"].pint.magnitude[0, 0, 0])
 
 
 #: every concrete pipeline module shipped by the package
@@ -125,7 +142,6 @@ MODULE_IDS = [cls.__name__ for cls in ALL_MODULES]
 def test_remove_prior_analysis_preserves_acquisition_data(simulated_recording, dataset_scope):
     import copy
     import pandas as pd
-    from pyBrainAnalyzIR.dataclasses.dataset import DataSet
     from pyBrainAnalyzIR.dataclasses.statistics import Statistics
     from pyBrainAnalyzIR.sigproc.roi import roi_average
 
@@ -161,7 +177,6 @@ def test_remove_prior_analysis_preserves_acquisition_data(simulated_recording, d
 
 def test_remove_prior_analysis_validates_dataset_before_mutating(simulated_recording):
     import copy
-    from pyBrainAnalyzIR.dataclasses.dataset import DataSet
 
     rec, _ = simulated_recording
     rec["od"] = rec["amp"].copy()
@@ -177,7 +192,6 @@ def test_remove_prior_analysis_validates_dataset_before_mutating(simulated_recor
 def test_roi_average_module_accepts_multiple_named_roi_tables(simulated_recording, dataset_scope):
     import numpy as np
     import pandas as pd
-    from pyBrainAnalyzIR.dataclasses.dataset import DataSet
     from pyBrainAnalyzIR.pipelines.modules.roi import ROIAverage
 
     rec, _ = simulated_recording
@@ -472,8 +486,6 @@ def test_pipeline_chains_previous_jobs():
 
 @pytest.mark.parametrize("alias", ["last", "prev", "previous"])
 def test_pipeline_aliases_resolve_in_place_and_restore_after_errors(simulated_recording, alias):
-    from pyBrainAnalyzIR.pipelines.pipeline import cedalion_module
-
     rec, _ = simulated_recording
 
     class CopyData(cedalion_module):

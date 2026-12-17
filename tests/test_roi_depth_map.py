@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 pytest.importorskip("PySide6.QtWidgets")
+pytest.importorskip("cedalion")
 
 from pyBrainAnalyzIR.vis.roi_depth_map import (  # noqa: E402
     DepthMapDialog,

@@ -64,9 +64,13 @@ def test_pca_handles_inputs_that_break_cedalion(segments):
     ts, mask = _series(), _mask(*segments)
     with pytest.raises((ValueError, IndexError)):
         cedalion_motion.pca(ts, mask)
-    cleaned, _, _ = motion_correct_pca(ts, mask)
+    cleaned, n_sv, svs = motion_correct_pca(ts, mask)
     assert cleaned.dims == ts.dims
     assert np.isfinite(_values(cleaned)).all()
+    assert np.isfinite(svs).all()
+    if len(segments) == 1:
+        assert cleaned is ts
+        assert n_sv == 0
 
 
 def test_pca_without_motion_returns_input_unchanged():

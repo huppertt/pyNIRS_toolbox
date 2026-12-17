@@ -96,7 +96,10 @@ class RemoveShortGapsRule:
 
 
 EventEditRule = RenameEventRule | RemoveEventsRule | RemoveShortGapsRule
-StimulusRule = AlignmentRule | AlignmentMarkRule | EventFromMarkRule | OffsetEventRule | BookendEventRule | EventEditRule
+StimulusRule = (
+    AlignmentRule | AlignmentMarkRule | EventFromMarkRule
+    | OffsetEventRule | BookendEventRule | EventEditRule
+)
 
 
 @dataclass
@@ -347,6 +350,7 @@ def _condition(
             raise ValueError(f"Unknown count comparison: {condition.operator}")
         if not math.isfinite(condition.value) or condition.value < 0 or not float(condition.value).is_integer():
             raise ValueError("Event counts must be nonnegative whole numbers.")
+
         def count_matches(count: int) -> bool:
             return {
                 "any": count > 0,
@@ -404,7 +408,7 @@ def matches(
     return result
 
 
-def apply_groups(
+def apply_groups(  # pylint: disable=too-many-nested-blocks
     recordings: list[tuple[str, list[dict[str, Any]]]], groups: list[RuleGroup],
     *, alignment_marks: dict[str, dict[str, float]] | None = None,
 ) -> list[Result]:
@@ -435,7 +439,7 @@ def apply_groups(
                     raise ValueError("Unknown alignment method.")
                 if not math.isfinite(rule.bandwidth) or rule.bandwidth <= 0:
                     raise ValueError("Alignment bandwidth must be finite and positive.")
-                if type(rule.absolute) is not bool:
+                if not isinstance(rule.absolute, bool):
                     raise ValueError("Alignment absolute flag must be boolean.")
                 if rule.method == "template" or (rule.method == "xcorr" and rule.absolute):
                     if not rule.template:

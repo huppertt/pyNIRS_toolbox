@@ -522,8 +522,6 @@ class Statistics_Bootstrapping(cedalion_module):
         from pyBrainAnalyzIR.dataclasses.dataset import DataSet
 
         if self.previous_job is not None:
-            from pyBrainAnalyzIR.pipelines.modules.glm import GLM
-
             if isinstance(self.previous_job, GLM):
                 return self._run_glm(data, DataSet)
             module, is_hyperscanning = self._connectivity_module()

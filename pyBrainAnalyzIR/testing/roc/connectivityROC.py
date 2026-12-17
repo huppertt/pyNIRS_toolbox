@@ -220,7 +220,7 @@ class _ConnectivityROC:
         alpha_levels = np.asarray(alpha_levels, dtype=float)
         if (
             alpha_levels.ndim != 1
-            or not len(alpha_levels)
+            or alpha_levels.size == 0
             or not np.isfinite(alpha_levels).all()
             or np.any((alpha_levels < 0) | (alpha_levels > 1))
         ):

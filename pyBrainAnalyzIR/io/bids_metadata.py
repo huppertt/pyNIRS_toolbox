@@ -848,7 +848,7 @@ def stage_bids_export(
             if "filename" not in old:
                 raise ValueError(f"{scans_file} has no filename column")
             keep = old[old["filename"].map(
-                lambda name: (folder / str(name)).resolve() not in vacated
+                lambda name, parent=folder: (parent / str(name)).resolve() not in vacated
             )]
             if staged.exists():
                 current = pd.read_csv(staged, sep="\t", keep_default_na=False)

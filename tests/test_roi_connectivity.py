@@ -83,6 +83,7 @@ def test_resting_roi_correlations_match_core_and_pearson(roi_pair, ar, robust):
 @pytest.mark.parametrize("unordered", [False, True])
 def test_hyperscanning_keeps_dataset_scope_and_per_person_roi(roi_pair, ar, robust, unordered):
     job = _module(hyperscanning, ar, robust)
+    job.options["symmetric"] = False
     job.options["unordered"] = unordered
     expected = compute_hyperscanning(
         {rec.meta_data["subject"]: rec["amp_roi"] for rec in roi_pair.dataset},

@@ -4,9 +4,11 @@ import pytest
 import xarray as xr
 from scipy.io import savemat
 
-import cedalion.dataclasses as cdc
+pytest.importorskip("cedalion")
 
-from pyBrainAnalyzIR.io import loadDirectory, loadDotNIRS, loadNIRx
+import cedalion.dataclasses as cdc  # noqa: E402
+
+from pyBrainAnalyzIR.io import loadDirectory, loadDotNIRS, loadNIRx  # noqa: E402
 
 
 def _dotnirs_payload():

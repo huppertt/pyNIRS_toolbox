@@ -3,8 +3,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from pyBrainAnalyzIR.dataclasses.dataset import DataSet
-from pyBrainAnalyzIR.utils.rules_helpers import (
+pytest.importorskip("cedalion")
+
+from pyBrainAnalyzIR.dataclasses.dataset import DataSet  # noqa: E402
+from pyBrainAnalyzIR.utils.rules_helpers import (  # noqa: E402
     RuleError, RuleSet, apply_rules, describe_ruleset, split_by_pattern, validate_ruleset)
 
 
@@ -34,7 +36,7 @@ VISIT = {
 def test_if_else_and_else_if_rules():
     baby, mom, other = _rec(BABY), _rec(MOM), _rec("/data/x/scan.snirf")
     for rec in (baby, mom, other):
-        assert apply_rules(rec, [RELATIONSHIP, VISIT]) == []
+        assert not apply_rules(rec, [RELATIONSHIP, VISIT])
     assert (baby.meta_data["relationship"], baby.meta_data["visit"]) == ("baby", "v1")
     assert (mom.meta_data["relationship"], mom.meta_data["visit"]) == ("mother", "v2")
     assert other.meta_data["visit"] == "unknown"
@@ -49,7 +51,7 @@ def test_string_templates_mix_demographics_and_variables_without_changing_litera
         {"set": "DEMOGRAPHICS['literal']", "to": "{pair}_{relationship}"},
         {"set": "DEMOGRAPHICS['label']", "from": "VARIABLE['label']"},
     ])
-    assert apply_rules(rec, RuleSet.from_json(rules.to_json()), variables={"scan": "003"}) == []
+    assert not apply_rules(rec, RuleSet.from_json(rules.to_json()), variables={"scan": "003"})
     assert rec.meta_data["subject"] == "4002_mom"
     assert rec.meta_data["label"] == "4002_mom_003"
     assert rec.meta_data["literal"] == "{pair}_{relationship}"
@@ -147,7 +149,7 @@ def test_import_excel_action_matches_and_updates_demographics(tmp_path):
     }]
     rec = _rec("/data/sub-01.snirf", subject="sub-01", session="ses-1", age=4)
 
-    assert apply_rules(rec, recipe) == []
+    assert not apply_rules(rec, recipe)
     assert rec.meta_data["age"] == 5
     assert rec.meta_data["group"] == "control"
 
@@ -188,6 +190,6 @@ def test_import_excel_action_matches_on_virtual_filename_column(tmp_path):
         "import": {"file": str(source), "match": ["filename"]}
     }])
 
-    assert warnings == []
+    assert not warnings
     assert rec.meta_data["age"] == 5
     assert "filename" not in rec.meta_data

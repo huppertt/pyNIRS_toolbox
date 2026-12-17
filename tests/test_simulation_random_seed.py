@@ -32,7 +32,7 @@ def test_ar_noise_and_data_are_reproducible():
     time = np.arange(1, 301) * 0.1
     noise_a = simdata.ARnoise(t=time, random_seed=19)
     noise_b = simdata.ARnoise(t=time, random_seed=19)
-    np.testing.assert_array_equal(noise_a["amp"].values, noise_b["amp"].values)
+    np.testing.assert_array_equal(noise_a["amp"].pint.magnitude, noise_b["amp"].pint.magnitude)
 
     stim = simevents.rand_stim_design(t=time, ncond=1, random_seed=2)
     data_a, truth_a = simdata.Data(
@@ -47,8 +47,8 @@ def test_ar_noise_and_data_are_reproducible():
         modifiers=[simdata.simMotionArtifact],
         random_seed=23,
     )
-    np.testing.assert_array_equal(data_a["amp"].values, data_b["amp"].values)
-    np.testing.assert_array_equal(truth_a.values, truth_b.values)
+    np.testing.assert_array_equal(data_a["amp"].pint.magnitude, data_b["amp"].pint.magnitude)
+    np.testing.assert_array_equal(truth_a.pint.magnitude, truth_b.pint.magnitude)
 
 
 @pytest.mark.parametrize("seed", [3, 4, 19, 29])
@@ -97,8 +97,8 @@ def test_connectivity_simulations_are_reproducible():
     rec_b, truth_b = simdata.connectivity(
         noise=noise, pmax=2, random_seed=37
     )
-    np.testing.assert_array_equal(rec_a["amp"].values, rec_b["amp"].values)
-    np.testing.assert_array_equal(truth_a.values, truth_b.values)
+    np.testing.assert_array_equal(rec_a["amp"].pint.magnitude, rec_b["amp"].pint.magnitude)
+    np.testing.assert_array_equal(truth_a.pint.magnitude, truth_b.pint.magnitude)
 
     shortsep_a, shortsep_truth_a = simdata.connectivity_shortsep(
         sigma=0, t=np.arange(300) * 0.1, random_seed=41
@@ -107,10 +107,10 @@ def test_connectivity_simulations_are_reproducible():
         sigma=0, t=np.arange(300) * 0.1, random_seed=41
     )
     np.testing.assert_array_equal(
-        shortsep_a["amp"].values, shortsep_b["amp"].values
+        shortsep_a["amp"].pint.magnitude, shortsep_b["amp"].pint.magnitude
     )
     np.testing.assert_array_equal(
-        shortsep_truth_a.values, shortsep_truth_b.values
+        shortsep_truth_a.pint.magnitude, shortsep_truth_b.pint.magnitude
     )
 
 
@@ -120,11 +120,11 @@ def test_simdataset_is_reproducible_with_distinct_recordings():
 
     assert len(dataset_a.dataset) == len(dataset_b.dataset) == 2
     for rec_a, rec_b in zip(dataset_a.dataset, dataset_b.dataset):
-        np.testing.assert_array_equal(rec_a["amp"].values, rec_b["amp"].values)
+        np.testing.assert_array_equal(rec_a["amp"].pint.magnitude, rec_b["amp"].pint.magnitude)
 
     first = dataset_a.dataset[0]
     second = dataset_a.dataset[1]
-    assert not np.array_equal(first["amp"].values, second["amp"].values)
+    assert not np.array_equal(first["amp"].pint.magnitude, second["amp"].pint.magnitude)
 
 
 def test_registered3d_places_the_default_probe_on_the_forehead():
@@ -135,8 +135,8 @@ def test_registered3d_places_the_default_probe_on_the_forehead():
     plain, _ = simdata.Data(snr=5, random_seed=3)
     rec, _ = simdata.Data(snr=5, random_seed=3, registered3D=True)
 
-    np.testing.assert_allclose(rec["amp"].values, plain["amp"].values)
-    np.testing.assert_allclose(plain.geo3d.values[:, 2], 0)
+    np.testing.assert_allclose(rec["amp"].pint.magnitude, plain["amp"].pint.magnitude)
+    np.testing.assert_allclose(plain.geo3d.pint.magnitude[:, 2], 0)
     assert not probe_views_available(plain)
     assert probe_views_available(rec)
 
@@ -156,4 +156,4 @@ def test_registered3d_places_the_default_probe_on_the_forehead():
     assert np.all((distances > 25) & (distances < 36))
 
     dset, _ = simdata.simdataset(num_files=2, snr=5, random_seed=4, registered3D=True)
-    np.testing.assert_allclose(dset.dataset[0].geo3d.values, rec.geo3d.values)
+    np.testing.assert_allclose(dset.dataset[0].geo3d.pint.magnitude, rec.geo3d.pint.magnitude)

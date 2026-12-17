@@ -297,6 +297,7 @@ def test_public_launcher_exports_and_window_lifecycle(qt_app):
     window = view_statistics(_first_level())
     assert isinstance(window, StatisticsViewer)
     assert window in _OPEN_WINDOWS
+    qt_app.processEvents()
     window.close()
     from PySide6.QtCore import QCoreApplication, QEvent
     QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)

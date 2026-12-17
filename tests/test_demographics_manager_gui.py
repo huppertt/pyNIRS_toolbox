@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 pytest.importorskip("PySide6.QtWidgets")
+pytest.importorskip("cedalion")
 
 from PySide6.QtCore import QPoint  # noqa: E402
 from PySide6.QtWidgets import QInputDialog, QMenu, QMessageBox  # noqa: E402

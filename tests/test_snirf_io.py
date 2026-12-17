@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 
 pytest.importorskip("snirf")
+pytest.importorskip("cedalion")
 
 import cedalion  # noqa: E402
 import cedalion.dataclasses as cdc  # noqa: E402

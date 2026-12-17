@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 pytest.importorskip("PySide6.QtWidgets")
+pytest.importorskip("cedalion")
 
 import h5py  # noqa: E402
 import pandas as pd  # noqa: E402
@@ -45,7 +46,7 @@ def test_alignment_marks_context_menu_names_and_recording_anchors(monkeypatch, q
     viewer.rename_alignment_mark("anchor", "start")
     assert "start" in marks and "anchor" not in marks
     viewer.remove_alignment_mark("start")
-    assert marks == {}
+    assert not marks
     qt_app.processEvents()
     viewer.close()
 
@@ -1134,8 +1135,6 @@ def test_changed_saved_rules_are_confirmed_before_overwrite(tmp_path, monkeypatc
 
 
 def test_update_asks_before_changing_existing_sidecars(tmp_path, monkeypatch):
-    from PySide6.QtWidgets import QMessageBox
-
     window, root, _ = _export_window(tmp_path, monkeypatch)
     assert window.export_to_bids()
     window.change_demographic_value("custom", ["rec_run01.snirf"], "edited")
@@ -1183,7 +1182,6 @@ def test_size_conflict_can_rename_existing_bids_file(tmp_path, monkeypatch):
         lambda conflict: {"subject": "01", "session": "baseline",
                           "task": "tapping", "run": "02"},
     )
-    from PySide6.QtWidgets import QMessageBox
     monkeypatch.setattr(window, "_confirm_bids_changes", lambda title, message: True)
 
     assert window.export_to_bids()
@@ -1361,8 +1359,6 @@ def test_string_builder_action_in_primary_and_else_if_branches(tmp_path):
 def test_existing_bids_entity_changes_are_confirmed_and_rename_files(
     tmp_path, monkeypatch, field, value
 ):
-    from PySide6.QtWidgets import QMessageBox
-
     window, root, _ = _export_window(tmp_path, monkeypatch)
     assert window.export_to_bids()
     window.close()
@@ -1370,7 +1366,7 @@ def test_existing_bids_entity_changes_are_confirmed_and_rename_files(
     old = Path(window._source_rows[0]["_path"])
     original_bytes = old.read_bytes()
     custom_sidecar = old.with_name(old.name.replace("_nirs.snirf", "_custom.json"))
-    custom_sidecar.write_text('{"custom": true}')
+    custom_sidecar.write_text('{"custom": true}', encoding="utf-8")
     window.show_all_checkbox.setChecked(True)
     window.change_demographic_value(field, [old.name], value)
     questions = []
@@ -1386,7 +1382,7 @@ def test_existing_bids_entity_changes_are_confirmed_and_rename_files(
     new = Path(window._source_rows[0]["_path"])
     assert new != old and not old.exists()
     assert new.read_bytes() == original_bytes
-    assert new.with_name(new.name.replace("_nirs.snirf", "_custom.json")).read_text() == (
+    assert new.with_name(new.name.replace("_nirs.snirf", "_custom.json")).read_text(encoding="utf-8") == (
         '{"custom": true}'
     )
     assert not custom_sidecar.exists()
@@ -1407,8 +1403,6 @@ def test_existing_bids_entity_changes_are_confirmed_and_rename_files(
 
 @pytest.mark.parametrize("delete_all", [False, True])
 def test_deletions_are_pending_confirmed_and_keep_other_files(tmp_path, monkeypatch, delete_all):
-    from PySide6.QtWidgets import QMessageBox
-
     window, root, _ = _export_window(tmp_path, monkeypatch, runs=("01", "02"))
     assert window.export_to_bids()
     window.close()
@@ -1512,8 +1506,6 @@ def test_manager_optode_sidecar_loads_without_replacing_snirf_landmarks(
 
 
 def test_existing_run_names_can_be_swapped_without_overwriting_raw_data(tmp_path, monkeypatch):
-    from PySide6.QtWidgets import QMessageBox
-
     window, root, _ = _export_window(tmp_path, monkeypatch, runs=("01", "02"))
     assert window.export_to_bids()
     window.close()
@@ -1535,8 +1527,6 @@ def test_existing_run_names_can_be_swapped_without_overwriting_raw_data(tmp_path
 
 
 def test_cancel_deletion_restores_table_and_empty_folders_are_removed(tmp_path, monkeypatch):
-    from PySide6.QtWidgets import QMessageBox
-
     window, root, _ = _export_window(tmp_path, monkeypatch)
     assert window.export_to_bids()
     window.close()
@@ -1578,7 +1568,7 @@ def test_deleting_recording_prunes_empty_nested_subject_folders(tmp_path, monkey
 
 
 def test_bids_change_confirmation_scrolls_and_keeps_buttons_visible(tmp_path, monkeypatch):
-    from PySide6.QtWidgets import QDialog, QDialogButtonBox, QScrollArea
+    from PySide6.QtWidgets import QDialog, QScrollArea
 
     window = DatasetBidsManager(tmp_path)
     captured = {}
@@ -1723,7 +1713,7 @@ def test_stimulus_template_editor_validates_rows_and_preserves_input():
     dialog.close()
 
 
-def test_stimulus_template_alignment_editor_and_controls(monkeypatch):
+def test_stimulus_template_alignment_editor_and_controls(monkeypatch, qt_app):
     from PySide6.QtWidgets import QDialog
     from pyBrainAnalyzIR.vis.stimulus_alignment_viewer import (
         EventTemplateDialog, StimulusAlignmentWindow,
@@ -1765,6 +1755,7 @@ def test_stimulus_template_alignment_editor_and_controls(monkeypatch):
     viewer.edit_template()
     assert viewer.method_combo.currentData() == "first"
     assert not viewer.method_combo.model().item(index).isEnabled()
+    qt_app.processEvents()
     viewer.close()
 
 

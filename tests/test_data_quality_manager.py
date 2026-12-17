@@ -169,7 +169,7 @@ def test_mask_display_mode_applies_to_channel_detail_and_heatmap():
 
 
 def test_data_quality_manager_accepts_single_recording_and_draws_tabs():
-    from PySide6.QtWidgets import QMenuBar  # noqa: E402
+    from PySide6.QtWidgets import QMenu, QMenuBar  # noqa: E402
 
     rec = _recording()
     window = DataQualityManager(rec)
@@ -181,8 +181,8 @@ def test_data_quality_manager_accepts_single_recording_and_draws_tabs():
     assert len(window.channel_figure.axes) >= 1
     menu_bar = window.findChild(QMenuBar)
     export_menu = next(
-        action.menu() for action in menu_bar.actions()
-        if action.text() == "Export Results"
+        menu for menu in menu_bar.findChildren(QMenu)
+        if menu.title() == "Export Results"
     )
     assert [action.text() for action in export_menu.actions()] == [
         "Export to Excel",
@@ -303,7 +303,7 @@ class Recording:
 
 
 def test_nirsviewir_data_review_menu_opens_data_quality_manager(monkeypatch):
-    from PySide6.QtWidgets import QMenuBar  # noqa: E402
+    from PySide6.QtWidgets import QMenu, QMenuBar  # noqa: E402
 
     nirsview = importlib.import_module("pyBrainAnalyzIR.vis.NIRSviewIR")
     manager_module = importlib.import_module("pyBrainAnalyzIR.vis.data_quality_manager")
@@ -318,8 +318,8 @@ def test_nirsviewir_data_review_menu_opens_data_quality_manager(monkeypatch):
 
     menu_bar = window.findChild(QMenuBar)
     data_review_menu = next(
-        action.menu() for action in menu_bar.actions()
-        if action.text() == "Data Review"
+        menu for menu in menu_bar.findChildren(QMenu)
+        if menu.title() == "Data Review"
     )
     data_review_menu.actions()[0].trigger()
 

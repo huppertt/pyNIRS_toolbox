@@ -503,6 +503,7 @@ class DatasetBidsManager(QMainWindow):
 
     def __init__(self, bids_folder: str | Path, *, background_load: bool = False):
         super().__init__()
+        self._application = None
         self.setWindowTitle("Dataset BIDS Manager")
         self.resize(1200, 760)
         self.bids_folder = Path(bids_folder)
@@ -1646,7 +1647,7 @@ class DatasetBidsManager(QMainWindow):
             except OSError as exc:
                 QMessageBox.critical(self, title, f"Could not write the BIDS folder:\n{exc}")
                 return False
-        moved = {source: target for source, target in plan.moves}
+        moved = dict(plan.moves)
         kept_rows = []
         for row, demographics in zip(self._source_rows, self.demographics):
             if Path(row[_PATH_KEY]).resolve() in self._pending_deletions:

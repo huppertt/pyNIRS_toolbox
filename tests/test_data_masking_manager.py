@@ -94,6 +94,7 @@ def test_manager_uses_ipython_qt_loop_without_blocking(monkeypatch):
     assert window.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
     assert window in masking_module._OPEN_WINDOWS
 
+    real_app.processEvents()
     window.close()
     real_app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     real_app.processEvents()
@@ -117,6 +118,7 @@ def test_manager_blocks_when_requested_and_exits_when_closed(monkeypatch):
         def exec(self):
             exec_calls.append(True)
             manager = masking_module._OPEN_WINDOWS[-1]
+            real_app.processEvents()
             manager.close()
             real_app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
             real_app.processEvents()

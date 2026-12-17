@@ -491,8 +491,9 @@ class RuleGroupEditor(QWidget):
             return
         self.rules = rules
         self.group_kind = (
-            "alignment" if rules and all(isinstance(rule, (sr.AlignmentRule, sr.AlignmentMarkRule))
-                                        for rule in rules) else "rules"
+            "alignment" if rules and all(
+                isinstance(rule, (sr.AlignmentRule, sr.AlignmentMarkRule)) for rule in rules
+            ) else "rules"
         )
         self._update_group_controls()
         self._refresh_rules()

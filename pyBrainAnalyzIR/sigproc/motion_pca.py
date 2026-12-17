@@ -29,6 +29,7 @@ def motion_correct_pca(ts, t_inc, n_sv=0.97):
 
     Returns:
         ``(ts_cleaned, n_sv, svs)`` as in Cedalion; ``(ts, 0, [])`` without motion.
+        Zero-variance motion samples leave the input unchanged with zero components.
     """
     if not np.any(t_inc.values == TAINTED):
         return ts, 0, np.array([])
@@ -45,7 +46,10 @@ def motion_correct_pca(ts, t_inc, n_sv=0.97):
 
     yo = y_zscore.copy()
     V, St, _ = svd(np.dot(y_zscore.T, y_zscore))
-    svs = St / np.sum(St)
+    total_variance = np.sum(St)
+    if total_variance == 0:
+        return ts, 0, np.zeros_like(St)
+    svs = St / total_variance
     svsc = np.cumsum(svs)
     if 0 < n_sv < 1:
         n_sv = np.where(~(svsc < n_sv))[0][0]

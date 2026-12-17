@@ -15,6 +15,7 @@ def TDDR(data, Fs, split_PosNeg, usePCA):
 
     missing = ~np.isfinite(d)
     if missing.any():
+        d = d.copy()
         time = np.arange(d.shape[0])
         for column in range(d.shape[1]):
             finite = np.isfinite(d[:, column])

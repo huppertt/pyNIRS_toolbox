@@ -110,7 +110,7 @@ def _resolve_ar_order(requested, *data):
         time = np.asarray(recording.time.values, dtype=float)
         intervals = np.diff(time)
         intervals = intervals[np.isfinite(intervals) & (intervals > 0)]
-        if not len(intervals):
+        if intervals.size == 0:
             raise ValueError("Cannot infer the AR order: time must contain increasing samples.")
         sample_rates.append(1.0 / float(np.median(intervals)))
     return int(round(8.0 * min(sample_rates)))

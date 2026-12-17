@@ -60,7 +60,7 @@ class EventTemplateDialog(QDialog):
             self.add_row(values)
         buttons = QHBoxLayout()
         add_button = QPushButton("Add row", self)
-        add_button.clicked.connect(lambda: self.add_row())
+        add_button.clicked.connect(lambda: self.add_row())  # pylint: disable=unnecessary-lambda
         buttons.addWidget(add_button)
         remove_button = QPushButton("Remove selected rows", self)
         remove_button.clicked.connect(self.remove_rows)
@@ -380,8 +380,12 @@ class StimulusAlignmentWindow(QDialog):
             rename = menu.addMenu("Rename alignment mark")
             remove = menu.addMenu("Remove alignment mark")
             for name in self.alignment_marks:
-                rename_action = rename.addAction(name, lambda checked=False, name=name: self._prompt_alignment_mark(name))
-                remove_action = remove.addAction(name, lambda checked=False, name=name: self.remove_alignment_mark(name))
+                rename_action = rename.addAction(
+                    name, lambda checked=False, name=name: self._prompt_alignment_mark(name)
+                )
+                remove_action = remove.addAction(
+                    name, lambda checked=False, name=name: self.remove_alignment_mark(name)
+                )
                 editable = self.allow_alignment_marks and (
                     name in self.group_mark_times if self.group_mode
                     else name not in stimulus_rules.SCAN_BOUNDARY_MARKS
@@ -391,7 +395,8 @@ class StimulusAlignmentWindow(QDialog):
         return menu
 
     def _plot_context_menu(self, event) -> None:
-        if event.button != 3 or event.inaxes not in self.figure.axes or event.xdata is None:
+        if (event.button != 3 or event.xdata is None
+                or event.inaxes not in self.figure.axes):  # pylint: disable=unsupported-membership-test
             return
         menu = self._alignment_marks_menu(float(event.xdata))
         menu.exec(QCursor.pos())

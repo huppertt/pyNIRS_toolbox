@@ -63,7 +63,7 @@ def _number(value: Any) -> float:
 
 
 def _version(data: dict) -> None:
-    if type(data.get("version")) is not int or data["version"] != 1:
+    if type(data.get("version")) is not int or data["version"] != 1:  # pylint: disable=unidiomatic-typecheck
         raise ValueError("Unsupported stimulus rules JSON version.")
 
 
@@ -171,6 +171,7 @@ def build_files(
     files = {}
     seen = set()
     seen_paths = set()
+
     def conditions(rows: list[sr.Condition]) -> list[dict]:
         return [
             {**asdict(row), "value": float(row.value),

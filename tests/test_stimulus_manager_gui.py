@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 
 pytest.importorskip("PySide6.QtWidgets")
+pytest.importorskip("cedalion")
 
 from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtGui import QCloseEvent  # noqa: E402

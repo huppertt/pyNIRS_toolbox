@@ -10,8 +10,10 @@ import xarray as xr
 from matplotlib import colormaps
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.cm import ScalarMappable
+from matplotlib.collections import PolyCollection
 from matplotlib.colors import Normalize
 from matplotlib.figure import Figure
+from matplotlib.patches import Patch
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QActionGroup, QBrush, QColor, QCursor, QFont
 from PySide6.QtWidgets import (
@@ -456,8 +458,14 @@ class StatisticsViewer(QMainWindow):
         self.legend_figure.clear()
         self.fit_legend = None
         if handles:
+            labels = [handle.get_label() for handle in handles]
+            handles = [
+                Patch(facecolor=handle.get_facecolor()[0], edgecolor="none")
+                if isinstance(handle, PolyCollection) else handle
+                for handle in handles
+            ]
             self.fit_legend = self.legend_figure.legend(
-                handles=handles, labels=[handle.get_label() for handle in handles],
+                handles=handles, labels=labels,
                 loc="center", frameon=False, fontsize="small",
             )
         self.legend_canvas.draw_idle()

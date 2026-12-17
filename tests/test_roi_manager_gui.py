@@ -80,7 +80,7 @@ def test_3d_probe_gets_disabled_anatomical_mode_selector(simulated_recording):
     rec, _ = simulated_recording
     assert not _has_3d_probe(rec)
     geometry = rec.geo3d.copy(deep=True)
-    geometry.values[:, -1] = np.linspace(0, 0.02, geometry.shape[0])
+    geometry.pint.magnitude[:, -1] = np.linspace(0, 0.02, geometry.shape[0])
     rec.geo3d = geometry
     assert _has_3d_probe(rec)
     dialog = ROIDefinitionDialog(rec)

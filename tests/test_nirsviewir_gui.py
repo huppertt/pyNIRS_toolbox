@@ -14,7 +14,7 @@ pytest.importorskip("PySide6.QtWidgets")
 pytest.importorskip("cedalion")
 
 from PySide6.QtCore import QPoint, Qt  # noqa: E402
-from PySide6.QtWidgets import QApplication, QDialog, QMenuBar, QMessageBox  # noqa: E402
+from PySide6.QtWidgets import QApplication, QDialog, QMenu, QMenuBar, QMessageBox  # noqa: E402
 
 from pyBrainAnalyzIR.dataclasses.dataset import DataSet  # noqa: E402
 from pyBrainAnalyzIR.vis.bids_info_manager import BidsInfoManager  # noqa: E402
@@ -34,9 +34,9 @@ class Recording:
 
 def _file_menu(window):
     menu_bar = window.findChild(QMenuBar)
-    for action in menu_bar.actions():
-        if action.text() == "File":
-            return action.menu()
+    for menu in menu_bar.findChildren(QMenu):
+        if menu.title() == "File":
+            return menu
     raise AssertionError("File menu not found")
 
 
@@ -139,16 +139,16 @@ def test_timecourse_context_menu_controls_subtypes_and_scale(roi_dataset):
     menu = window._build_timecourse_menu()
     actions = {action.text(): action for action in menu.actions() if not action.isSeparator()}
     assert actions["Keep global scale"].isChecked()
-    assert actions["HbO"].isChecked()
-    assert actions["HbR"].isChecked()
+    assert actions["850.0nm"].isChecked()
+    assert actions["760.0nm"].isChecked()
     data = window.data
     finite = data.to_numpy()
     finite = finite[np.isfinite(finite)]
     np.testing.assert_allclose(window.ax_ts.get_ylim(), [finite.min(), finite.max()])
 
-    actions["HbR"].trigger()
+    actions["760.0nm"].trigger()
     assert len(window._ts_lines) == 1
-    assert window._ts_lines[0].get_label() == "HbO"
+    assert window._ts_lines[0].get_label() == "Left 850.0nm"
     np.testing.assert_allclose(window.ax_ts.get_ylim(), [finite.min(), finite.max()])
     window._update_timecourse()
     assert len(window._ts_lines) == 1
@@ -523,7 +523,8 @@ def test_registration_menu_opens_roi_manager_and_stores_tables(monkeypatch):
     assert [action.text() for action in menu_bar.actions()][1:4] == [
         "Edit Data", "Registration", "Analysis",
     ]
-    registration_menu = menu_bar.actions()[2].menu()
+    registration_menu = next(menu for menu in menu_bar.findChildren(QMenu)
+                             if menu.title() == "Registration")
     assert [action.text() for action in registration_menu.actions()] == [
         "Probe-Head Model Registration", "Define Region-of-Interest",
     ]
@@ -548,7 +549,8 @@ def test_probe_head_model_registration_stores_result_only_on_ok(monkeypatch, acc
     dataset = DataSet([Recording()])
     window = nirsview.NIRSviewIRWindow(dataset)
     menu_bar = window.findChild(QMenuBar)
-    registration_menu = menu_bar.actions()[2].menu()
+    registration_menu = next(menu for menu in menu_bar.findChildren(QMenu)
+                             if menu.title() == "Registration")
     registration_menu.actions()[0].trigger()
     manager = window._registration_window
     assert manager.dataset is not dataset
@@ -1252,22 +1254,29 @@ def test_file_tree_context_menu_expands_and_collapses(monkeypatch):
     window.file_tree.expandAll()
     assert top_level.isExpanded()
 
-    def choose_action(menu, _position, action_text):
-        return next(action for action in menu.actions() if action.text() == action_text)
+    class Menu:
+        choice = ""
 
-    monkeypatch.setattr(
-        nirsview.QMenu,
-        "exec",
-        lambda menu, position: choose_action(menu, position, "Collapse All"),
-    )
+        def __init__(self, _parent):
+            self.actions = []
+
+        def addAction(self, text):
+            self.actions.append(text)
+            return text
+
+        def addSeparator(self):
+            pass
+
+        def exec(self, _position):
+            assert self.choice in self.actions
+            return self.choice
+
+    monkeypatch.setattr(nirsview, "QMenu", Menu)
+    Menu.choice = "Collapse All"
     window._show_file_list_menu(QPoint(0, 0))
     assert not top_level.isExpanded()
 
-    monkeypatch.setattr(
-        nirsview.QMenu,
-        "exec",
-        lambda menu, position: choose_action(menu, position, "Expand All"),
-    )
+    Menu.choice = "Expand All"
     window._show_file_list_menu(QPoint(0, 0))
     assert top_level.isExpanded()
 

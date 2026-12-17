@@ -2,9 +2,11 @@ import json
 
 import pytest
 
-from pyBrainAnalyzIR.utils import stimulus_rules as sr
-from pyBrainAnalyzIR.utils import stimulus_rules_io as sio
-from pyBrainAnalyzIR.utils.stimulus_alignment import TemplateEvent
+pytest.importorskip("cedalion")
+
+from pyBrainAnalyzIR.utils import stimulus_rules as sr  # noqa: E402
+from pyBrainAnalyzIR.utils import stimulus_rules_io as sio  # noqa: E402
+from pyBrainAnalyzIR.utils.stimulus_alignment import TemplateEvent  # noqa: E402
 
 
 def test_stimulus_rule_types_roundtrip_without_losing_parameters(tmp_path):
@@ -38,8 +40,10 @@ def test_stimulus_manifest_groups_task_names_conditions_and_paths_roundtrip(tmp_
         )),
         sio.SavedGroup("rest", "First group", sr.RuleGroup(identifier="group-1")),
     ]
-    files = sio.build_files(groups, alignment_marks={"tap": {"anchor": {"sub-1/one.snirf": 10}}},
-                          source_events={"sub-1/one.snirf": [{"trial_type": "raw", "onset": 1, "duration": 2}]})
+    files = sio.build_files(
+        groups, alignment_marks={"tap": {"anchor": {"sub-1/one.snirf": 10}}},
+        source_events={"sub-1/one.snirf": [{"trial_type": "raw", "onset": 1, "duration": 2}]},
+    )
     for relative, content in files.items():
         path = tmp_path / relative
         path.parent.mkdir(parents=True, exist_ok=True)

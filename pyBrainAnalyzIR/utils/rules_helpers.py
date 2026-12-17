@@ -705,6 +705,7 @@ def _run_import(step, ctx):
             + ", ".join(missing_demographics)
         )
         return
+
     def match_value(column):
         if column.casefold() == "filename":
             return ctx.path.name if ctx.path is not None else None

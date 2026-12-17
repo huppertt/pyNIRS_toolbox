@@ -3,7 +3,9 @@ from dataclasses import dataclass
 
 import pytest
 
-from pyBrainAnalyzIR.utils import participants_exclusions as exclusions
+pytest.importorskip("cedalion")
+
+from pyBrainAnalyzIR.utils import participants_exclusions as exclusions  # noqa: E402
 
 
 @dataclass

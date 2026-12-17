@@ -3,7 +3,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from pyBrainAnalyzIR.utils.stimulus_alignment import (
+pytest.importorskip("cedalion")
+
+from pyBrainAnalyzIR.utils.stimulus_alignment import (  # noqa: E402
     MarkSet,
     TemplateEvent,
     align_marks,

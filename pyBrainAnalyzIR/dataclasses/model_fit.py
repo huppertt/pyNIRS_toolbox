@@ -138,7 +138,6 @@ class GroupModelFit:
         return any(_factor_uses_name(factor, name)
                    for term in description.rhs_termlist for factor in term.factors)
 
-
     def _training_design(self) -> pd.DataFrame:
         training = self.observations.copy()
         for name, offset in self.centers.items():

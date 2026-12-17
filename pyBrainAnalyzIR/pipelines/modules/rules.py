@@ -36,8 +36,8 @@ class demographics_rules(cedalion_module):
         self._cite = None
         self.options = OptionsDict({
             'ruleset': RuleSetOption(RuleSet(), description='Rules to apply',
-                                    help='A list of rules, a RuleSet, or the path of a JSON recipe file.',
-                                    formatter=lambda opt: f"<RuleSet: {len(opt.value)} rules>"),
+                                     help='A list of rules, a RuleSet, or the path of a JSON recipe file.',
+                                     formatter=lambda opt: f"<RuleSet: {len(opt.value)} rules>"),
             'verbose': BooleanOption(True, description='Print warnings',
                                      help='Print a warning for each file a rule could not be applied to.'),
         })
