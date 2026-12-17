@@ -13,6 +13,18 @@ def TDDR(data, Fs, split_PosNeg, usePCA):
     shp = data.shape
     d = np.reshape(data.as_numpy().data, (shp[0], shp[1] * shp[2]))
 
+    missing = ~np.isfinite(d)
+    if missing.any():
+        time = np.arange(d.shape[0])
+        for column in range(d.shape[1]):
+            finite = np.isfinite(d[:, column])
+            if finite.any():
+                d[~finite, column] = np.interp(
+                    time[~finite], time[finite], d[finite, column]
+                )
+            else:
+                d[:, column] = 0
+
     if usePCA:
         U, S, V = np.linalg.svd(d)
         U = U[:, :len(S)]
@@ -23,6 +35,7 @@ def TDDR(data, Fs, split_PosNeg, usePCA):
     else:
         d = local_tddr(d, Fs, split_PosNeg)
 
+    d[missing] = np.nan
     data.data = np.reshape(d, shp)
     return data
 

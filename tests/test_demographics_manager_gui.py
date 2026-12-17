@@ -8,7 +8,8 @@ import pytest
 
 pytest.importorskip("PySide6.QtWidgets")
 
-from PySide6.QtWidgets import QInputDialog, QMessageBox  # noqa: E402
+from PySide6.QtCore import QPoint  # noqa: E402
+from PySide6.QtWidgets import QInputDialog, QMenu, QMessageBox  # noqa: E402
 
 from pyBrainAnalyzIR.dataclasses.dataset import DataSet  # noqa: E402
 from pyBrainAnalyzIR.vis.demographics_manager import DemographicsManager  # noqa: E402
@@ -82,6 +83,41 @@ def test_demographics_header_tooltip_shows_saved_description():
         "Participant age in years."
     )
     assert manager.table.horizontalHeaderItem(gender_column).toolTip() == ""
+
+
+def test_header_menu_assigns_only_categorical_columns_to_tree_roles(monkeypatch):
+    manager = DemographicsManager(DataSet([
+        Recording(21, "M"),
+        Recording(34, "F"),
+    ]))
+    gender_column = manager._columns.index("gender")
+    age_column = manager._columns.index("age")
+    assert "gender" in manager._hierarchy_categorical_columns
+    assert "age" not in manager._hierarchy_categorical_columns
+
+    header = manager.table.horizontalHeader()
+    position = QPoint(header.sectionPosition(gender_column) + 1, 1)
+
+    def select_group(menu, _position):
+        return next(
+            action for action in menu.actions()
+            if action.text() == "Assign as Group label"
+        )
+
+    monkeypatch.setattr(QMenu, "exec_", select_group)
+    manager._show_header_menu(position)
+    assert manager.hierarchy_roles == {"group": "gender"}
+
+    actions = []
+    monkeypatch.setattr(
+        QMenu, "exec_",
+        lambda menu, _position: actions.extend(
+            action.text() for action in menu.actions()
+        ),
+    )
+    position = QPoint(header.sectionPosition(age_column) + 1, 1)
+    manager._show_header_menu(position)
+    assert not any(action.startswith("Assign as ") for action in actions)
 
 
 def test_hide_extra_demographics_preserves_values_and_mixed_columns():

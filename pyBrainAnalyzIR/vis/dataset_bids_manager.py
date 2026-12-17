@@ -44,6 +44,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QScrollArea,
     QSplitter,
+    QStackedWidget,
     QStyle,
     QStyleOptionHeader,
     QHeaderView,
@@ -59,12 +60,15 @@ from PySide6.QtWidgets import (
 
 from pyBrainAnalyzIR.io import bids, bids_metadata
 from pyBrainAnalyzIR.utils import rules_helpers
+from pyBrainAnalyzIR.utils import participants_exclusions as exclusions_io
 from pyBrainAnalyzIR.utils import stimulus_rules
+from pyBrainAnalyzIR.utils import stimulus_rules_io as stimulus_io
 from pyBrainAnalyzIR.vis.bids_info_manager import BidsTemplateEditor
 from pyBrainAnalyzIR.vis.demographics_manager import UnitsDialog
 from pyBrainAnalyzIR.vis.demographics_rule_builder import DemographicsRuleBuilder
 from pyBrainAnalyzIR.vis.stimulus_alignment_viewer import StimulusAlignmentWindow
 from pyBrainAnalyzIR.vis.stimulus_rule_builder import StimulusRulesPanel
+from pyBrainAnalyzIR.vis.stimulus_event_matrix import StimulusEventMatrix
 
 _ALL_TASKS = "(all tasks)"
 
@@ -207,6 +211,7 @@ def _recording_inventory(path: Path) -> dict[str, Any]:
             key=lambda name: int(name[4:]) if name[4:].isdigit() else 0,
         )
         duration = ""
+        scan_bounds = None
         channels = 0
         recording_groups = (
             [nirs_container[name] for name in group_names]
@@ -244,8 +249,17 @@ def _recording_inventory(path: Path) -> dict[str, Any]:
                 if timeseries is not None and len(timeseries.shape) >= 2:
                     channels = max(channels, int(timeseries.shape[1]))
                 time = data_group.get("time")
-                if time is not None and time.size > 1:
+                if time is not None and time.size:
                     endpoints = np.asarray([time[0], time[-1]], dtype=float)
+                    if time.size == 2 and timeseries is not None and timeseries.shape[0] > 2:
+                        endpoints[1] = endpoints[0] + endpoints[1] * (timeseries.shape[0] - 1)
+                    if not np.all(np.isfinite(endpoints)) or endpoints[1] < endpoints[0]:
+                        raise ValueError(f"{path} has invalid recording time bounds")
+                    scan_bounds = (
+                        [float(endpoints[0]), float(endpoints[1])] if scan_bounds is None
+                        else [min(scan_bounds[0], float(endpoints[0])),
+                              max(scan_bounds[1], float(endpoints[1]))]
+                    )
                     elapsed = abs(endpoints[1] - endpoints[0])
                     duration = f"{elapsed:.3f}".rstrip("0").rstrip(".")
             for stim in _snirf_groups(nirs, "stim", "stim"):
@@ -286,6 +300,7 @@ def _recording_inventory(path: Path) -> dict[str, Any]:
         _VARIABLES_KEY: {"Scan duration (s)": duration, **events},
         _PATH_KEY: str(path),
         _DEMOGRAPHICS_KEY: demographics,
+        "_scan_bounds": scan_bounds,
         **events,
     }
 
@@ -315,7 +330,8 @@ def _bids_inventory_row(snirf_file: Path, bids_folder: Path) -> dict[str, Any]:
     demographics = {"exclude": False, **stored["demographics"]}
     variables = {"Scan duration (s)": inventory[_VARIABLES_KEY]["Scan duration (s)"]}
     row = {"File": snirf_file.name, _PATH_KEY: str(snirf_file),
-           _DEMOGRAPHICS_KEY: demographics, _VARIABLES_KEY: variables}
+           _DEMOGRAPHICS_KEY: demographics, _VARIABLES_KEY: variables,
+           "_scan_bounds": inventory["_scan_bounds"]}
     if stored["events"] is None:
         variables.update({
             key: value for key, value in inventory[_VARIABLES_KEY].items()
@@ -501,7 +517,15 @@ class DatasetBidsManager(QMainWindow):
         self._closing = False
         self.import_window: DatasetImportWindow | None = None
         self._source_rows: list[dict[str, Any]] = []
+        self._stimulus_source_cache: dict[str, Any] = {}
+        self._pending_stimulus_updates: set[str] = set()
+        self._stimulus_update_timer = QTimer(self)
+        self._stimulus_update_timer.setSingleShot(True)
+        self._stimulus_update_timer.setInterval(150)
+        self._stimulus_update_timer.timeout.connect(self._auto_update_stimulus)
+        self.stimulus_matrix: StimulusEventMatrix | None = None
         self._pending_deletions: set[Path] = set()
+        self.participant_exclusions: list[dict[str, str]] = []
         self.demographics: list[dict[str, Any]] = []
         self.ruleset = rules_helpers.RuleSet()
         self._syncing_selection = False
@@ -541,7 +565,12 @@ class DatasetBidsManager(QMainWindow):
         layout.addWidget(self.load_panel)
         self.load_panel.hide()
         splitter = QSplitter(Qt.Vertical, central)
-        table_panel = QWidget(splitter)
+        self.upper_views = QStackedWidget(splitter)
+        table_panel = QWidget(self.upper_views)
+        self.upper_views.addWidget(table_panel)
+        self.stimulus_matrix_panel = QWidget(self.upper_views)
+        QVBoxLayout(self.stimulus_matrix_panel).setContentsMargins(0, 0, 0, 0)
+        self.upper_views.addWidget(self.stimulus_matrix_panel)
         table_layout = QVBoxLayout(table_panel)
         table_layout.setContentsMargins(0, 0, 0, 0)
         self.show_all_checkbox = QCheckBox("Show all", table_panel)
@@ -608,6 +637,7 @@ class DatasetBidsManager(QMainWindow):
         )
         self.tabs = QTabWidget(splitter)
         demographics_tab = QWidget(self.tabs)
+        self.demographics_tab = demographics_tab
         tools_layout = QHBoxLayout(demographics_tab)
         scroll = QScrollArea(demographics_tab)
         scroll.setWidgetResizable(True)
@@ -653,17 +683,11 @@ class DatasetBidsManager(QMainWindow):
             lambda checked=False: self.stimulus_rules_panel.add_group()
         )
         controls_layout.addWidget(self.add_stimulus_group_button)
-        self.apply_stimulus_groups_button = QPushButton("Apply rule groups", stimulus_controls)
-        self.apply_stimulus_groups_button.clicked.connect(
-            lambda checked=False: self.run_stimulus_groups(
-                self.stimulus_task_combo.currentText()
-            )
-        )
-        controls_layout.addWidget(self.apply_stimulus_groups_button)
         controls_layout.addStretch(1)
         self.stimulus_rules_panel = StimulusRulesPanel(
             self.open_rule_alignment, self.run_stimulus_groups, stimulus_splitter,
         )
+        self.stimulus_rules_panel.changed.connect(self._schedule_stimulus_update)
         stimulus_splitter.addWidget(stimulus_controls)
         stimulus_splitter.addWidget(self.stimulus_rules_panel)
         stimulus_splitter.setStretchFactor(0, 1)
@@ -683,6 +707,7 @@ class DatasetBidsManager(QMainWindow):
             parent=self.tabs,
         )
         self.tabs.addTab(self.description_editor, "Edit Dataset Description")
+        self.tabs.currentChanged.connect(self._update_upper_view)
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([360, 360])
@@ -751,6 +776,7 @@ class DatasetBidsManager(QMainWindow):
             paths.add(path)
         candidate = self._source_rows + additions
         if self._apply_recipe(self.ruleset, candidate):
+            self._apply_participant_exclusions()
             self._source_rows = candidate
             self._refresh_table()
 
@@ -862,16 +888,20 @@ class DatasetBidsManager(QMainWindow):
 
     def _show_demographics_context_menu(self, position: QPoint) -> None:
         index = self.table.indexAt(position)
-        column_name = None
-        if index.isValid() and index.column() > 0:
-            if not self.table.selectionModel().isRowSelected(
-                index.row(), self.table.rootIndex()
-            ):
-                self.table.clearSelection()
-                self.table.selectRow(index.row())
-            column_name = self.table.horizontalHeaderItem(index.column()).text()
+        column_name = self._select_demographics_context_row(index)
         menu = self._demographics_context_menu(column_name)
         menu.exec(self.table.viewport().mapToGlobal(position))
+
+    def _select_demographics_context_row(self, index) -> str | None:
+        """Select the row under a context click, including the filename column."""
+        if not index.isValid():
+            return None
+        if not self.table.selectionModel().isRowSelected(index.row(), self.table.rootIndex()):
+            self.table.clearSelection()
+            self.table.selectRow(index.row())
+        if index.column() > 0:
+            return self.table.horizontalHeaderItem(index.column()).text()
+        return None
 
     def _show_demographics_header_context_menu(self, position) -> None:
         menu = self._demographics_context_menu()
@@ -911,6 +941,13 @@ class DatasetBidsManager(QMainWindow):
         restore_action.triggered.connect(
             lambda checked=False: self.mark_selected_for_deletion(False)
         )
+        menu.addSeparator()
+        reason_action = menu.addAction("Edit exclusion reason…")
+        selected_excluded = self._selected_excluded_recordings()
+        reason_action.setEnabled(len(selected_excluded) == 1)
+        reason_action.triggered.connect(
+            lambda checked=False: self._edit_exclusion_reason()
+        )
         return menu
 
     def _selected_bids_paths(self) -> set[Path]:
@@ -920,6 +957,68 @@ class DatasetBidsManager(QMainWindow):
             for index in self.table.selectionModel().selectedRows()
         }
         return selected & existing
+
+    def _selected_excluded_recordings(self) -> list[dict[str, Any]]:
+        paths = {
+            str(Path(self.table.item(index.row(), 0).data(Qt.UserRole)).resolve())
+            for index in self.table.selectionModel().selectedRows()
+            if self.table.item(index.row(), 0) is not None
+        }
+        return [
+            row for row, demographics in zip(self._source_rows, self.demographics)
+            if str(Path(row[_PATH_KEY]).resolve()) in paths
+            and bids_metadata.is_excluded(demographics.get("exclude"))
+        ]
+
+    def _edit_exclusion_reason(self) -> None:
+        selected = self._selected_excluded_recordings()
+        if len(selected) != 1:
+            return
+        row = selected[0]
+        demographics = next(
+            demo for source, demo in zip(self._source_rows, self.demographics)
+            if source is row
+        )
+        try:
+            exact = exclusions_io.exact_for(demographics, self.participant_exclusions)
+            selector = exclusions_io.selector_for(demographics)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Edit exclusion reason", str(exc))
+            return
+        matches = [
+            item for item in self.participant_exclusions
+            if exclusions_io.matches(item, demographics)
+        ]
+        initial = exact.get("reason", "") if exact else (
+            matches[0].get("reason", "") if matches else ""
+        )
+        value, accepted = QInputDialog.getMultiLineText(
+            self, "Edit exclusion reason",
+            f"Reason for excluding {row.get('File', 'this recording')}:", initial,
+        )
+        if not accepted:
+            return
+        if exact is None:
+            exact = {**selector, "reason": ""}
+            self.participant_exclusions.append(exact)
+        exact["reason"] = value
+        self._refresh_table()
+
+    def _apply_participant_exclusions(self) -> None:
+        for demographics in self.demographics:
+            if any(
+                exclusions_io.matches(exclusion, demographics)
+                for exclusion in self.participant_exclusions
+            ):
+                demographics["exclude"] = True
+
+    def _load_participant_exclusions(self, rows: list[dict[str, Any]]) -> None:
+        self.participant_exclusions = exclusions_io.load(
+            self.bids_folder / exclusions_io.EXCLUSIONS_FILE
+        )
+        exclusions_io.apply_to_rows(
+            rows, self.participant_exclusions, _DEMOGRAPHICS_KEY,
+        )
 
     def mark_selected_for_deletion(self, delete: bool = True) -> None:
         """Queue deletion without changing any file until export is confirmed."""
@@ -1031,17 +1130,76 @@ class DatasetBidsManager(QMainWindow):
             )
         return ""
 
-    def _export_recordings(self) -> list[bids_metadata.BidsExportRecording]:
+    def _export_recordings(
+        self, *, apply_stimulus: bool = False,
+    ) -> list[bids_metadata.BidsExportRecording]:
         """Include all recordings; exclusion applies to analysis, not storage."""
+        edited = {}
+        if apply_stimulus:
+            for task, page in self.stimulus_rules_panel.pages.items():
+                if not page.groups.count():
+                    continue
+                recordings = self.task_recordings(task)
+                results = self._evaluate_stimulus_groups(task, recordings)
+                if results is not None:
+                    for key, result in zip(self._task_recording_ids(task), results):
+                        if result.events is not None:
+                            edited[key] = result.events
         return [
             bids_metadata.BidsExportRecording(
                 source=Path(row[_PATH_KEY]),
                 demographics=demographics,
-                events=row.get(_EVENTS_KEY),
+                events=edited.get(row[_PATH_KEY], row.get(_EVENTS_KEY)),
             )
             for row, demographics in zip(self._source_rows, self.demographics)
             if Path(row[_PATH_KEY]).resolve() not in self._pending_deletions
         ]
+
+    def _stimulus_export_files(self, recordings: list[bids_metadata.BidsExportRecording]) -> dict[str, str]:
+        groups = self.stimulus_rules_panel.saved_groups()
+        group_tasks = {saved.task for saved in groups}
+        marks: dict[str, dict] = {}
+        sources = {}
+        rows = {row[_PATH_KEY]: row for row in self._source_rows}
+        for recording in recordings:
+            source = str(recording.source)
+            target = bids_metadata.bids_target(self.bids_folder, recording.demographics)
+            relative = target.relative_to(self.bids_folder).as_posix()
+            task = _text(recording.demographics.get("task", ""))
+            page = self.stimulus_rules_panel.pages.get(task)
+            if page is not None:
+                for name, positions in page.alignment_marks.items():
+                    if name not in stimulus_rules.SCAN_BOUNDARY_MARKS \
+                            and name not in page.generated_mark_names and source in positions:
+                        marks.setdefault(task, {}).setdefault(name, {})[relative] = positions[source]
+            if task in group_tasks:
+                events = rows[source].get(_EVENTS_KEY)
+                if events is None:
+                    events = self._stimulus_source_cache.get(source)
+                if events is None:
+                    events = bids_metadata.snirf_events(source)
+                sources[relative] = events.to_dict(orient="records") if isinstance(events, pd.DataFrame) else events
+        return stimulus_io.build_files(groups, alignment_marks=marks, source_events=sources)
+
+    def _restore_stimulus_bundle(self, bundle: dict | None) -> None:
+        if bundle is None:
+            return
+        groups = stimulus_io.decode_bundle(bundle)
+        self.stimulus_rules_panel.restore_groups(groups)
+        for task, marks in bundle.get("alignment_marks", {}).items():
+            self.stimulus_rules_panel.set_task(task)
+            page = self.stimulus_rules_panel.pages[task]
+            page.alignment_marks.update({
+                name: {str(self.bids_folder / path): time for path, time in positions.items()}
+                for name, positions in marks.items()
+            })
+            page.refresh_marks()
+        sources = {
+            str(self.bids_folder / path): events for path, events in bundle.get("source_events", {}).items()
+        }
+        for row in self._source_rows:
+            if row[_PATH_KEY] in sources:
+                row[_EVENTS_KEY] = copy.deepcopy(sources[row[_PATH_KEY]])
 
     def _row_from_bids(self, snirf_file: Path) -> dict[str, Any]:
         return _bids_inventory_row(snirf_file, self.bids_folder)
@@ -1207,12 +1365,23 @@ class DatasetBidsManager(QMainWindow):
             self.column_units.update(info["units"])
             self.column_descriptions.update(info["descriptions"])
         rows = result["rows"]
+        try:
+            self._load_participant_exclusions(rows)
+        except (OSError, ValueError, TypeError) as exc:
+            self._finish_load_error(f"Could not load participant exclusions: {exc}")
+            return
         if not self._apply_recipe(ruleset, rows):
             self._finish_load_error("Could not apply the demographics rules to the loaded data.")
             return
         self.ruleset = ruleset
         self._refresh_rules_view()
         self._source_rows = rows
+        self._stimulus_source_cache.clear()
+        try:
+            self._restore_stimulus_bundle(result.get("stimulus_rules"))
+        except (ValueError, KeyError, TypeError) as exc:
+            self._finish_load_error(f"Could not load stimulus rules: {exc}")
+            return
         self._bids_has_data = result["has_data"]
         self._loading = False
         self._load_incomplete = False
@@ -1256,9 +1425,21 @@ class DatasetBidsManager(QMainWindow):
                 rows.append(self._row_from_bids(snirf_file))
             except Exception as exc:  # noqa: BLE001 - report unreadable files
                 failures.append(f"{snirf_file.name}: {exc}")
+        try:
+            self._load_participant_exclusions(rows)
+        except (OSError, ValueError, TypeError) as exc:
+            self._load_incomplete = True
+            QMessageBox.warning(self, "Load participant exclusions", str(exc))
+            return
         if self._apply_recipe(self.ruleset, rows):
             self._source_rows = rows
+            self._stimulus_source_cache.clear()
             self._refresh_rules_view()
+            try:
+                self._restore_stimulus_bundle(stimulus_io.read_bundle(self.bids_folder))
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                self._load_incomplete = True
+                QMessageBox.warning(self, "Load stimulus rules", str(exc))
         if failures:
             QMessageBox.warning(
                 self, "Load BIDS folder",
@@ -1372,7 +1553,11 @@ class DatasetBidsManager(QMainWindow):
             return False
         overwrite: set[Path] = set()
         while True:
-            recordings = self._export_recordings()
+            try:
+                recordings = self._export_recordings(apply_stimulus=True)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                QMessageBox.warning(self, title, f"Could not apply stimulus rules:\n{exc}")
+                return False
             conflicts = [
                 conflict for conflict in bids_metadata.find_snirf_conflicts(
                     self.bids_folder, recordings
@@ -1398,6 +1583,12 @@ class DatasetBidsManager(QMainWindow):
             self._refresh_table()
         with tempfile.TemporaryDirectory(prefix="bids_export_") as staging:
             try:
+                stimulus_files = self._stimulus_export_files(recordings)
+                previous = stimulus_io.read_bundle(self.bids_folder)
+                obsolete = {
+                    (stimulus_io.MANIFEST.parent / group["rules_file"]).as_posix()
+                    for group in previous["groups"]
+                } - set(stimulus_files) if previous is not None else set()
                 plan = bids_metadata.stage_bids_export(
                     self.bids_folder, recordings, staging,
                     readme=readme,
@@ -1407,8 +1598,15 @@ class DatasetBidsManager(QMainWindow):
                     descriptions=self.column_descriptions,
                     extra_files={
                         str(_DEMOGRAPHICS_RULES_RELATIVE_PATH):
-                            self.ruleset.to_json(indent=2) + "\n"
+                            self.ruleset.to_json(indent=2) + "\n",
+                        **stimulus_files,
+                        exclusions_io.EXCLUSIONS_FILE: exclusions_io.dumps(
+                            exclusions_io.include_flagged_recordings(
+                                recordings, self.participant_exclusions,
+                            )
+                        ),
                     },
+                    obsolete_extra_files=obsolete,
                     overwrite=overwrite,
                     delete=self._pending_deletions,
                 )
@@ -1455,10 +1653,17 @@ class DatasetBidsManager(QMainWindow):
                 continue
             target = moved.get(Path(row[_PATH_KEY]))
             if target is not None:
+                for page in self.stimulus_rules_panel.pages.values():
+                    for positions in page.alignment_marks.values():
+                        if row[_PATH_KEY] in positions:
+                            positions[str(target)] = positions.pop(row[_PATH_KEY])
                 row[_PATH_KEY], row["File"] = str(target), target.name
                 row[_DEMOGRAPHICS_KEY] = copy.deepcopy(demographics)
             kept_rows.append(row)
         self._source_rows = kept_rows
+        self.participant_exclusions = exclusions_io.include_flagged_recordings(
+            recordings, self.participant_exclusions,
+        )
         self._pending_deletions.clear()
         self._bids_has_data = True
         self._apply_recipe(self.ruleset, self._source_rows)
@@ -1678,6 +1883,7 @@ class DatasetBidsManager(QMainWindow):
             QMessageBox.warning(self, "Could not apply rules", str(exc))
             return False
         self.demographics = result
+        self._apply_participant_exclusions()
         self.rule_messages.setPlainText("\n".join(messages))
         return True
 
@@ -1696,8 +1902,89 @@ class DatasetBidsManager(QMainWindow):
     def _stimulus_task_changed(self, task: str) -> None:
         selected = task if task != _ALL_TASKS else None
         self.stimulus_rules_panel.set_task(selected)
+        self._alignment_marks_for_task(task)
         self.add_stimulus_group_button.setEnabled(selected is not None)
-        self.apply_stimulus_groups_button.setEnabled(selected is not None)
+        if selected:
+            self._schedule_stimulus_update(selected)
+        self._refresh_event_matrix()
+
+    def _alignment_marks_for_task(self, task: str) -> dict[str, dict[str, float]]:
+        """Refresh immutable scan boundaries without reading signals or event arrays."""
+        starts, ends, unavailable = {}, {}, []
+        for row, demo in zip(self._source_rows, self.demographics):
+            if task != _ALL_TASKS and _text(demo.get("task", "")) != task:
+                continue
+            key = row[_PATH_KEY]
+            bounds = row.get("_scan_bounds")
+            if bounds is not None:
+                starts[key], ends[key] = bounds
+                continue
+            starts[key] = 0.0
+            duration = row.get("Duration (s)")
+            if duration in (None, ""):
+                duration = row.get(_VARIABLES_KEY, {}).get("Scan duration (s)")
+            if duration not in (None, ""):
+                value = float(duration)
+                if not np.isfinite(value) or value < 0:
+                    raise ValueError(f"{row['File']}: invalid scan duration.")
+                ends[key] = value
+            else:
+                unavailable.append(row["File"])
+        automatic = dict(zip(stimulus_rules.SCAN_BOUNDARY_MARKS, (starts, ends)))
+        page = self.stimulus_rules_panel.pages.get(task)
+        if page is not None:
+            page.alignment_marks.update(automatic)
+            page.refresh_marks()
+            if unavailable:
+                page.messages.setText(
+                    f"End of Scan unavailable for {len(unavailable)} file(s) without scan timing metadata."
+                )
+                page.messages.setToolTip("\n".join(unavailable))
+            return page.alignment_marks
+        return automatic
+
+    def _update_upper_view(self) -> None:
+        tab = self.tabs.currentWidget()
+        self.upper_views.setVisible(tab in (self.demographics_tab, self.stimulus_tab))
+        self.upper_views.setCurrentIndex(1 if tab is self.stimulus_tab else 0)
+        self._refresh_event_matrix()
+
+    def _refresh_event_matrix(self) -> None:
+        if self.tabs.currentWidget() is not self.stimulus_tab:
+            return
+        if self.stimulus_matrix is None:
+            self.stimulus_matrix = StimulusEventMatrix(self.stimulus_matrix_panel)
+            self.stimulus_matrix_panel.layout().addWidget(self.stimulus_matrix)
+        task = self.stimulus_task_combo.currentText()
+        try:
+            recordings = self.task_recordings(task)
+            results = self._evaluate_stimulus_groups(task, recordings)
+            if results is not None:
+                recordings = [
+                    (label, result.events if result.events is not None else events)
+                    for (label, events), result in zip(recordings, results)
+                ]
+            durations = [
+                float(row.get("Duration (s)") or 0)
+                for row, demo in zip(self._source_rows, self.demographics)
+                if task == _ALL_TASKS or _text(demo.get("task", "")) == task
+            ]
+            self.stimulus_matrix.set_recordings(
+                recordings, durations,
+                statuses=[
+                    "validated" if result.validated else "unvalidated"
+                    for result in results
+                ] if results is not None else None,
+            )
+            page = self.stimulus_rules_panel.pages.get(task)
+            if page is not None:
+                names = set()
+                for _, events in recordings:
+                    rows = events.to_dict(orient="records") if isinstance(events, pd.DataFrame) else events
+                    names.update(str(event.get("trial_type", "event")) for event in rows)
+                page.set_event_types(sorted(names))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self.stimulus_matrix.show_error(str(exc))
 
     def task_recordings(self, task: str) -> list[tuple[str, Any]]:
         """Return ``(file name, events)`` for recordings of ``task`` (stimulus groups only)."""
@@ -1707,9 +1994,48 @@ class DatasetBidsManager(QMainWindow):
                 continue
             events = row.get(_EVENTS_KEY)
             if events is None:
-                events = bids_metadata.snirf_events(row[_PATH_KEY])
+                key = row[_PATH_KEY]
+                if key not in self._stimulus_source_cache:
+                    self._stimulus_source_cache[key] = bids_metadata.snirf_events(key)
+                events = self._stimulus_source_cache[key]
             recordings.append((row.get("File") or Path(row[_PATH_KEY]).name, events))
         return recordings
+
+    def _task_recording_ids(self, task: str) -> list[str]:
+        return [
+            row[_PATH_KEY] for row, demo in zip(self._source_rows, self.demographics)
+            if task == _ALL_TASKS or _text(demo.get("task", "")) == task
+        ]
+
+    def _connect_alignment_marks(self, viewer: StimulusAlignmentWindow, task: str) -> None:
+        page = self.stimulus_rules_panel.pages.get(task)
+        if page is not None:
+            viewer.alignment_marks_changed.connect(page.refresh_marks)
+            viewer.alignment_mark_renamed.connect(page.rename_mark)
+            viewer.alignment_marks_changed.connect(lambda: self._schedule_stimulus_update(task))
+
+    def _schedule_stimulus_update(self, task: str) -> None:
+        self._pending_stimulus_updates.add(task)
+        self._stimulus_update_timer.start()
+
+    def _auto_update_stimulus(self) -> None:
+        if self._loading or self._load_incomplete or self._closing:
+            return
+        pending = set(self._pending_stimulus_updates)
+        self._pending_stimulus_updates.clear()
+        for task in pending:
+            page = self.stimulus_rules_panel.pages.get(task)
+            if page is None:
+                continue
+            if not page.groups.count():
+                page.messages.setText("Add a rule group to begin.")
+                continue
+            try:
+                self._evaluate_stimulus_groups(task, self.task_recordings(task))
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                page.messages.setText(f"Could not update stimulus rules: {exc}")
+                page.messages.setToolTip(str(exc))
+        self._refresh_event_matrix()
 
     def open_stimulus_alignment(self, task: str | None = None) -> StimulusAlignmentWindow | None:
         task = task or self.stimulus_task_combo.currentText()
@@ -1726,24 +2052,70 @@ class DatasetBidsManager(QMainWindow):
                 self, "Event mark alignment", f"No recordings have task '{task}'."
             )
             return None
-        self.stimulus_alignment_window = StimulusAlignmentWindow(
-            recordings, "" if task == _ALL_TASKS else task, self, pipeline_results=results,
+        if task != _ALL_TASKS and task not in self.stimulus_rules_panel.pages:
+            self.stimulus_rules_panel.set_task(task)
+        page = self.stimulus_rules_panel.pages.get(task)
+        group = page.add_group(kind="alignment") if page is not None else None
+        viewer = StimulusAlignmentWindow(
+            [
+                (label, result.events if result.events is not None else events)
+                for (label, events), result in zip(recordings, results)
+            ] if results is not None else recordings,
+            "" if task == _ALL_TASKS else task, self,
+            pipeline_results=results,
+            alignment_marks=copy.deepcopy(self._alignment_marks_for_task(task)),
+            recording_ids=self._task_recording_ids(task),
+            allow_alignment_marks=task != _ALL_TASKS,
+            rule_mode=group is not None, group_mode=group is not None,
         )
-        self.stimulus_alignment_window.show()
-        return self.stimulus_alignment_window
+        if group is not None:
+            def save_group() -> None:
+                if page.groups.indexOf(group) < 0:
+                    QMessageBox.warning(self, "Alignment group", "The alignment group was removed.")
+                    return
+                group.rules = viewer.alignment_group_rules()
+                group._refresh_rules()
+
+            def discard_group() -> None:
+                index = page.groups.indexOf(group)
+                if index >= 0 and not group.rules:
+                    page.remove_group(index)
+
+            viewer.accepted.connect(save_group)
+            viewer.rejected.connect(discard_group)
+        self.stimulus_alignment_window = viewer
+        viewer.show()
+        return viewer
 
     def open_rule_alignment(
         self, task: str, add_rule: Callable[[stimulus_rules.AlignmentRule], None],
     ) -> StimulusAlignmentWindow | None:
+        page = self.stimulus_rules_panel.pages[task]
         try:
             recordings = self.task_recordings(task)
-        except (OSError, ValueError, KeyError) as exc:
-            QMessageBox.warning(self, "Event mark alignment", f"Could not read events:\n{exc}")
+            identifiers = self._task_recording_ids(task)
+            groups = page.values()[:page.groups.currentIndex()]
+            events = [
+                (key, frame.to_dict(orient="records") if isinstance(frame, pd.DataFrame) else frame)
+                for key, (_, frame) in zip(identifiers, recordings)
+            ]
+            self._alignment_marks_for_task(task)
+            results = stimulus_rules.apply_groups(events, groups, alignment_marks={
+                name: positions for name, positions in page.alignment_marks.items()
+                if name not in page.generated_mark_names
+            })
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            QMessageBox.warning(self, "Event mark alignment", f"Could not prepare alignment:\n{exc}")
             return None
         if not recordings:
             QMessageBox.information(self, "Event mark alignment", f"No recordings have task '{task}'.")
             return None
-        viewer = StimulusAlignmentWindow(recordings, task, self, rule_mode=True)
+        viewer = StimulusAlignmentWindow(
+            [(label, result.events) for (label, _), result in zip(recordings, results)],
+            task, self, rule_mode=True, allow_alignment_marks=False,
+            alignment_marks=copy.deepcopy(page.alignment_marks), recording_ids=identifiers,
+        )
+        viewer.setWindowModality(Qt.WindowModal)
         viewer.accepted.connect(lambda: add_rule(viewer.alignment_rule()))
         self.stimulus_alignment_window = viewer
         viewer.show()
@@ -1753,24 +2125,59 @@ class DatasetBidsManager(QMainWindow):
         self, task: str, recordings: list[tuple[str, Any]],
     ) -> list[stimulus_rules.Result] | None:
         page = self.stimulus_rules_panel.pages.get(task)
+        if task == _ALL_TASKS:
+            combined = [stimulus_rules.Result("unmatched") for _ in recordings]
+            tasks = [
+                _text(demo.get("task", "")) for demo in self.demographics
+            ]
+            for name in dict.fromkeys(tasks):
+                indices = [index for index, value in enumerate(tasks) if value == name]
+                selected = [recordings[index] for index in indices]
+                results = self._evaluate_stimulus_groups(name, selected)
+                if results is not None:
+                    for index, result in zip(indices, results):
+                        combined[index] = result
+            return combined
         if page is None or not page.groups.count():
             return None
+        self._alignment_marks_for_task(task)
         groups = page.values()
         events = [
-            (label, frame.to_dict(orient="records") if isinstance(frame, pd.DataFrame) else frame)
-            for label, frame in recordings
+            (key, frame.to_dict(orient="records") if isinstance(frame, pd.DataFrame) else frame)
+            for key, (_, frame) in zip(self._task_recording_ids(task), recordings)
         ]
-        results = stimulus_rules.apply_groups(events, groups)
-        verified = sum(result.status == "verified" for result in results)
-        failed = sum(result.status == "failed" for result in results)
-        unmatched = len(results) - verified - failed
+        results = stimulus_rules.apply_groups(events, groups, alignment_marks={
+            name: positions for name, positions in page.alignment_marks.items()
+            if name not in page.generated_mark_names
+        })
+        for name in page.generated_mark_names:
+            page.alignment_marks[name] = {
+                key: result.alignment_marks[name]
+                for (key, _), result in zip(events, results) if name in result.alignment_marks
+            }
+        page.refresh_marks()
+        validated = sum(result.validated for result in results)
+        failed = sum("failed" in result.group_statuses.values() for result in results)
+        unvalidated = len(results) - validated
+        passed = sum(
+            "passed" in result.group_statuses.values() for result in results
+        )
         page.messages.setText(
-            f"{verified} verified, {failed} failed, {unmatched} did not match; hover for details."
+            f"{passed} passed, {validated} validated, {unvalidated} unvalidated "
+            f"({failed} failed); hover for details."
         )
         page.messages.setToolTip("\n".join(
-            f"{label}: {result.status}"
-            + (f" (group {result.group + 1})" if result.group is not None else "")
+            f"{label}: "
+            + ("validated" if result.validated else
+               "passed (not validated)" if result.status == "verified" else result.status)
+            + (f" (last executed group {result.group + 1})" if result.group is not None else "")
             + (f": {result.message}" if result.message else "")
+            + "".join(
+                f"\n  {page.groups.tabText(index)}: {result.group_statuses.get(group.identifier, 'skipped')}"
+                + (f" - {result.group_messages[group.identifier]}"
+                   if group.identifier in result.group_messages else "")
+                for index, group in enumerate(groups)
+            )
             for (label, _), result in zip(recordings, results)
         ))
         return results
@@ -1778,6 +2185,7 @@ class DatasetBidsManager(QMainWindow):
     def run_stimulus_groups(self, task: str) -> None:
         try:
             self._evaluate_stimulus_groups(task, self.task_recordings(task))
+            self._refresh_event_matrix()
         except (OSError, ValueError, KeyError, TypeError) as exc:
             page = self.stimulus_rules_panel.pages.get(task)
             if page is not None:
@@ -1827,6 +2235,17 @@ class DatasetBidsManager(QMainWindow):
                 item = _SortableItem(
                     _text(value), value if isinstance(value, (int, float)) else None
                 )
+                if field == "exclude" and bids_metadata.is_excluded(value):
+                    matching = [
+                        exclusion for exclusion in self.participant_exclusions
+                        if exclusions_io.matches(exclusion, demographics)
+                    ]
+                    reason = next(
+                        (exclusion["reason"] for exclusion in matching
+                         if exclusion.get("reason")), "",
+                    )
+                    if reason:
+                        item.setToolTip(f"Exclusion reason: {reason}")
                 self.table.setItem(index, column, item)
         self.table.resizeColumnsToContents()
         self._refresh_variables_table()

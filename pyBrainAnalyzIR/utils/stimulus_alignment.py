@@ -25,6 +25,8 @@ Example::
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import json
 import re
 from typing import Any, Iterable
 
@@ -33,6 +35,7 @@ import pandas as pd
 
 ALIGNMENT_METHODS = {
     "none": "None (recording time)",
+    "scan_start": "Start of Scan",
     "first": "First mark",
     "last": "Last mark",
     "xcorr": "All marks (cross-correlation)",
@@ -68,8 +71,48 @@ class TemplateEvent:
     duration: float
 
 
+@dataclass(frozen=True)
+class AlignmentReference:
+    signature: str
+    offset: float
+    scale: float = 1.0
+
+
+def mark_signature(marks: MarkSet) -> str:
+    """Identify alignment inputs without depending on filenames or dataset location."""
+    payload = json.dumps([
+        [float(time), str(name)] for time, name in zip(marks.onsets, marks.names)
+    ], separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def align_to_frozen_template(
+    marks: MarkSet, template: tuple[TemplateEvent, ...], bandwidth: float,
+) -> AlignedMarks:
+    """Correlate one scan with an immutable, event-type-specific reference."""
+    reference = MarkSet(
+        "template", np.asarray([event.onset for event in template]),
+        np.asarray([event.name for event in template], dtype=object),
+    )
+    offset = _correlation_offset(marks, reference, 0.1, bandwidth)
+    return AlignedMarks(marks.label, marks.onsets - offset, marks.names, offset)
+
+
 _NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
 _ONSET_LIST = re.compile(rf"{_NUMBER}(?:(?:\s*,\s*|\s+){_NUMBER})*")
+
+
+def parse_time_values(text: str) -> tuple[float, ...]:
+    """Parse a scalar or bracketed/comma/space-separated list of finite seconds."""
+    text = text.strip()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1].strip()
+    if not _ONSET_LIST.fullmatch(text):
+        raise ValueError("Enter one or more numeric time values.")
+    values = tuple(float(value) for value in re.split(r"[\s,]+", text))
+    if not all(np.isfinite(value) for value in values):
+        raise ValueError("Time values must be finite.")
+    return values
 
 
 def parse_template_rows(rows: Iterable[tuple[str, str, str]]) -> list[TemplateEvent]:
@@ -81,18 +124,17 @@ def parse_template_rows(rows: Iterable[tuple[str, str, str]]) -> list[TemplateEv
             continue
         if not name:
             raise ValueError(f"Row {row_number}: enter an event name.")
-        if onsets.startswith("[") and onsets.endswith("]"):
-            onsets = onsets[1:-1].strip()
-        if not _ONSET_LIST.fullmatch(onsets):
-            raise ValueError(f"Row {row_number}: enter one or more numeric onsets.")
+        try:
+            times = parse_time_values(onsets)
+        except ValueError as exc:
+            raise ValueError(f"Row {row_number}: {exc}") from None
         try:
             length = float(duration)
         except ValueError:
             raise ValueError(f"Row {row_number}: duration must be a single number.") from None
         if not np.isfinite(length) or length < 0:
             raise ValueError(f"Row {row_number}: duration must be finite and nonnegative.")
-        for value in re.split(r"[\s,]+", onsets):
-            onset = float(value)
+        for onset in times:
             if not np.isfinite(onset) or not np.isfinite(onset + length):
                 raise ValueError(f"Row {row_number}: onset and offset must be finite.")
             events.append(TemplateEvent(name, onset, length))
@@ -198,38 +240,44 @@ def _xcorr_offsets(
     return offsets
 
 
+def _correlation_offset(
+    recording: MarkSet, reference: MarkSet, resolution: float, bandwidth: float,
+) -> float:
+    types = sorted(set(map(str, recording.names)) & set(map(str, reference.names)))
+    if not types:
+        raise ValueError("No selected event types match the frozen alignment template.")
+    recording = _filtered(recording, types)
+    reference = _filtered(reference, types)
+    first, template_first = float(recording.onsets.min()), float(reference.onsets.min())
+    span = max(float(recording.onsets.max()) - first,
+               float(reference.onsets.max()) - template_first)
+    length = int(np.ceil((span + 8 * bandwidth) / resolution)) + 1
+    trains = _trains(
+        [recording, reference], np.array([first, template_first]), types,
+        -4 * bandwidth, length, resolution, _gaussian_kernel(bandwidth, resolution),
+    )
+    size = 1 << int(np.ceil(np.log2(2 * length)))
+    spectrum = np.fft.rfft(trains[0], size) * np.conj(np.fft.rfft(trains[1], size))
+    corr = np.fft.irfft(spectrum, size).sum(axis=0)
+    candidates = np.arange(-(length - 1), length)
+    values = corr[candidates % size]
+    ties = candidates[np.isclose(values, values.max(), rtol=1e-9, atol=1e-12)]
+    lag = ties[np.argmin(np.abs(ties))]
+    return first - template_first + float(lag) * resolution
+
+
 def _template_offsets(
     marks: list[MarkSet], template: np.ndarray, resolution: float, bandwidth: float,
 ) -> np.ndarray:
     """Correlate each file's selected marks with template marks, ignoring names."""
-    kernel = _gaussian_kernel(bandwidth, resolution)
-    template = np.sort(template)
-    template_first = float(template[0])
-    offsets = np.zeros(len(marks))
-    for i, item in enumerate(marks):
-        if not item.onsets.size:
-            continue
-        first = float(item.onsets[0])
-        reference = MarkSet("template", template, np.full(template.size, "mark"))
-        recording = MarkSet(item.label, item.onsets, np.full(item.onsets.size, "mark"))
-        span = max(item.onsets[-1] - first, template[-1] - template_first)
-        start = -4 * bandwidth
-        length = int(np.ceil((span + 8 * bandwidth) / resolution)) + 1
-        trains = _trains(
-            [recording, reference], np.array([first, template_first]),
-            ["mark"], start, length, resolution, kernel,
-        )
-        size = 1 << int(np.ceil(np.log2(2 * length)))
-        spectrum = np.fft.rfft(trains[0, 0], size) * np.conj(
-            np.fft.rfft(trains[1, 0], size)
-        )
-        corr = np.fft.irfft(spectrum, size)
-        candidates = np.arange(-(length - 1), length)
-        values = corr[candidates % size]
-        ties = candidates[np.isclose(values, values.max(), rtol=1e-9, atol=1e-12)]
-        lag = ties[np.argmin(np.abs(ties))]
-        offsets[i] = first - template_first + lag * resolution
-    return offsets
+    reference = MarkSet("template", template, np.full(template.size, "mark"))
+    return np.asarray([
+        _correlation_offset(
+            MarkSet(item.label, item.onsets, np.full(item.onsets.size, "mark")),
+            reference, resolution, bandwidth,
+        ) if item.onsets.size else 0.0
+        for item in marks
+    ])
 
 
 def align_marks(
@@ -242,12 +290,21 @@ def align_marks(
     max_shift: float | None = None,
     max_iter: int = 5,
     template: Iterable[TemplateEvent] | None = None,
+    scan_starts: list[float | None] | None = None,
 ) -> list[AlignedMarks]:
     """Align marks; ``event_types`` limits which file marks are used and returned."""
     if method not in ALIGNMENT_METHODS:
         raise ValueError(f"Unknown alignment method {method!r}")
     event_types = list(event_types) if event_types is not None else None
     selected = [_filtered(item, event_types) for item in marks]
+    if method == "scan_start":
+        if scan_starts is None or len(scan_starts) != len(marks):
+            raise ValueError("Start-of-scan alignment requires each recording's scan boundary.")
+        for i, start in enumerate(scan_starts):
+            if start is None:
+                selected[i] = MarkSet(marks[i].label, np.empty(0), np.empty(0, dtype=object))
+            elif not np.isfinite(start):
+                raise ValueError("Scan start must be finite.")
     if method == "xcorr":
         offsets = _xcorr_offsets(selected, resolution, bandwidth, max_shift, max_iter)
     elif method == "template":
@@ -262,6 +319,8 @@ def align_marks(
     aligned = []
     for i, item in enumerate(selected):
         offset, scale = float(offsets[i]), 1.0
+        if method == "scan_start" and scan_starts is not None and scan_starts[i] is not None:
+            offset = float(scan_starts[i])
         if item.onsets.size and method in ("first", "dilate"):
             offset = float(item.onsets[0])
         elif item.onsets.size and method == "last":

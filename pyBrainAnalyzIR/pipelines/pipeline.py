@@ -102,6 +102,12 @@ class cedalion_module:
         Tests: ``tests/test_pipeline_modules.py`` and
         ``tests/test_analysis_pipeline.py``.
         """
+        recordings = getattr(rec, "dataset", [rec])
+        for recording in recordings:
+            amplitudes = getattr(recording, "timeseries", {}).get("amp")
+            if amplitudes is not None:
+                recording.timeseries["amp"] = amplitudes.where(amplitudes > 0)
+
         # Make sure all previous jobs are run
         if self.previous_job is not None:
             rec = self.previous_job.run(rec)

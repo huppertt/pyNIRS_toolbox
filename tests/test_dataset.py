@@ -25,6 +25,7 @@ from pyBrainAnalyzIR.io.bids import (  # noqa: E402
     read_bids_data,
     read_bids_dataset,
     save_bids_demographics,
+    write_bids_data,
     write_bids_stim,
     write_bids_dataset,
 )
@@ -467,7 +468,17 @@ def test_write_bids_events_requires_onset_and_duration(tmp_path):
 
 
 def test_write_bids_dataset_writes_nirs_channel_and_optode_sidecars(tmp_path):
+    import xarray as xr
+    from cedalion.dataclasses.geometry import PointType
+
     rec, _ = simData.Data(snr=10)
+    landmark = rec.geo3d.isel(label=[0]).copy(
+        data=np.array([[0.0, 0.0, 90.0]]) * cedalion.units.mm
+    ).assign_coords(
+        label=("label", ["Nz"]),
+        type=("label", [PointType.LANDMARK]),
+    )
+    rec.geo3d = xr.concat([rec.geo3d, landmark], dim="label")
     rec.meta_data["subject"] = "subj_1"
     rec.meta_data["task"] = "finger"
     rec.meta_data["age"] = 34
@@ -594,6 +605,12 @@ def test_write_bids_dataset_writes_nirs_channel_and_optode_sidecars(tmp_path):
     assert loaded.data_description()["StimulusPresentation"] == {
         "SoftwareName": "Metadata stimulus software"
     }
+    loaded_recording = loaded.dataset[0]
+    assert "Nz" in loaded_recording.geo3d.label.values
+    np.testing.assert_allclose(
+        loaded_recording.geo3d.sel(label="Nz").pint.magnitude,
+        [0.0, 0.0, 90.0],
+    )
 
 
 def test_read_bids_dataset_applies_sidecar_overrides(tmp_path):
@@ -648,9 +665,21 @@ def test_read_bids_dataset_applies_sidecar_overrides(tmp_path):
         index=False,
     )
 
-    loaded = read_bids_dataset(tmp_path)
+    progress = []
+    loaded = read_bids_dataset(
+        tmp_path,
+        progress_callback=lambda done, total, current: progress.append(
+            (done, total, current)
+        ),
+    )
     loaded_rec = loaded.dataset[0]
 
+    snirf_file = next(tmp_path.rglob("*_nirs.snirf"))
+    assert progress == [
+        (0, 1, ""),
+        (0, 1, str(snirf_file)),
+        (1, 1, ""),
+    ]
     assert loaded_rec.meta_data["age"].magnitude == 99
     assert loaded_rec.meta_data["age"].units == cedalion.units.years
     assert loaded_rec.meta_data["gender"] == "X"
@@ -664,6 +693,24 @@ def test_read_bids_dataset_applies_sidecar_overrides(tmp_path):
     assert loaded_demographics.loc[0, "age"].magnitude == 99
     assert loaded_demographics.loc[0, "gender"] == "X"
     assert loaded_demographics.loc[0, "study_site"] == "north"
+
+
+def test_read_bids_data_defaults_participant_id_from_bids_filename(tmp_path):
+    rec, _ = simData.Data(snr=10)
+    subject_aliases = {
+        "subject", "subj", "subjid", "subjectid", "subject_id",
+        "participant_id", "sub", "id", "name",
+    }
+    for key in list(rec.meta_data):
+        if key.casefold() in subject_aliases:
+            rec.meta_data.pop(key)
+
+    write_bids_data(
+        rec, tmp_path, participant_id="BIDS42", run="01", task="finger",
+    )
+    loaded = read_bids_dataset(tmp_path, include_derivatives=False).dataset[0]
+
+    assert loaded.meta_data["participant_id"] == "BIDS42"
 
 
 def _write_two_session_bids_dataset(path):

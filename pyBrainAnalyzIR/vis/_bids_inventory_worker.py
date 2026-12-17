@@ -20,6 +20,7 @@ def main(folder: str) -> int:
         with contextlib.redirect_stdout(sys.stderr):
             from pyBrainAnalyzIR.io import bids_metadata
             from pyBrainAnalyzIR.utils.rules_helpers import RuleSet
+            from pyBrainAnalyzIR.utils.stimulus_rules_io import read_bundle
             from pyBrainAnalyzIR.vis.dataset_bids_manager import _bids_inventory_row
 
         root = Path(folder)
@@ -36,6 +37,7 @@ def main(folder: str) -> int:
             RuleSet.from_json(str(rules_path)).to_dict()
             if rules_path.exists() else RuleSet().to_dict()
         )
+        stimulus_rules = read_bundle(root)
         errors = RuleSet(ruleset.get("rules", [])).validate()
         if errors:
             raise ValueError("Invalid demographics rules:\n  " + "\n  ".join(errors))
@@ -49,7 +51,8 @@ def main(folder: str) -> int:
                 failures.append(f"{path}: {type(exc).__name__}: {exc}")
             _send({"type": "progress", "done": index + 1, "total": len(files)})
         _send({"type": "result", "has_data": has_data, "info": info,
-               "rows": rows, "failures": failures, "ruleset": ruleset})
+               "rows": rows, "failures": failures, "ruleset": ruleset,
+               "stimulus_rules": stimulus_rules})
         return 0
     except Exception:  # noqa: BLE001 - surface loader failures to the parent
         traceback.print_exc(file=sys.stderr)

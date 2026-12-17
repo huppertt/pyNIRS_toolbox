@@ -13,7 +13,7 @@ import cedalion.xrutils as xrutils
 from cedalion.io.snirf import read_snirf
 from pyBrainAnalyzIR.io.snirf import write_snirf
 from datetime import datetime
-from typing import Any
+from typing import Any, Callable
 
 from cedalion import units
 import pyBrainAnalyzIR
@@ -567,7 +567,11 @@ def _migrate_legacy_bids_file(legacy_path: Path, bids_path: Path) -> None:
     legacy_path.replace(bids_path)
 
 
-def read_bids_dataset(folder: str | Path, include_derivatives: bool = True):
+def read_bids_dataset(
+    folder: str | Path,
+    include_derivatives: bool = True,
+    progress_callback: Callable[[int, int, str], None] | None = None,
+):
     """Read a NIRS-BIDS dataset folder into a :class:`DataSet`.
 
     Metadata stored in BIDS TSV/JSON files is applied after the SNIRF file is
@@ -589,6 +593,8 @@ def read_bids_dataset(folder: str | Path, include_derivatives: bool = True):
     snirf_files = sorted(set(root.rglob("*_nirs.snirf")) | set(root.rglob("*_fnirs.snirf")))
     if not snirf_files:
         raise FileNotFoundError(f"No *_nirs.snirf or legacy *_fnirs.snirf files found in: {root}")
+    if progress_callback is not None:
+        progress_callback(0, len(snirf_files), "")
 
     dset = dataset.DataSet()
     description_path = root / "dataset_description.json"
@@ -607,7 +613,9 @@ def read_bids_dataset(folder: str | Path, include_derivatives: bool = True):
         else:
             raise ValueError("dataset_description.json must contain a JSON object")
         dset.description = dataset_description.get("Name", dset.description)
-    for snirf_file in snirf_files:
+    for index, snirf_file in enumerate(snirf_files):
+        if progress_callback is not None:
+            progress_callback(index, len(snirf_files), str(snirf_file))
         loaded = read_bids_data(snirf_file, root, include_derivatives=include_derivatives)
         for rec in loaded:
             rec_descriptors = copy.deepcopy(descriptors)
@@ -621,6 +629,8 @@ def read_bids_dataset(folder: str | Path, include_derivatives: bool = True):
                 )
             rec.meta_data["_bids_descriptors"] = rec_descriptors
             dset.import_data(rec)
+        if progress_callback is not None:
+            progress_callback(index + 1, len(snirf_files), "")
 
     return dset
 
@@ -643,7 +653,25 @@ def read_bids_data(
         _apply_bids_stim_metadata(rec, snirf_file, root, entities)
         _apply_bids_events_json_metadata(rec, snirf_file, root, entities)
         _apply_bids_probe_metadata(rec, snirf_file, root, entities)
+        participant_id = entities.get("sub")
+        if participant_id and not _has_subject_name_alias(rec.meta_data):
+            rec.meta_data["participant_id"] = participant_id
     return loaded
+
+
+def _has_subject_name_alias(metadata: dict) -> bool:
+    aliases = {
+        "subject", "subj", "subjid", "subjectid", "participant_id", "id", "name",
+    }
+    for key, value in metadata.items():
+        if str(key).strip().casefold() not in aliases or value is None:
+            continue
+        if isinstance(value, str) and not value.strip():
+            continue
+        if pd.api.types.is_scalar(value) and bool(pd.isna(value)):
+            continue
+        return True
+    return False
 
 
 def _find_bids_root(path: Path) -> Path:
@@ -977,8 +1005,23 @@ def _apply_bids_optodes_tsv(
         return
     if "label" not in geo.dims or "pos" not in geo.dims:
         raise ValueError("SNIRF probe geometry must have label and pos dimensions")
-    if len(optodes) != geo.sizes["label"]:
-        raise ValueError("BIDS optodes.tsv row count does not match SNIRF probe geometry")
+    geometry_types = geo.type.values if "type" in geo.coords else None
+    if geometry_types is None:
+        if len(optodes) != geo.sizes["label"]:
+            raise ValueError(
+                "BIDS optodes.tsv row count does not match SNIRF probe geometry"
+            )
+        optode_indices = list(range(geo.sizes["label"]))
+    else:
+        optode_indices = [
+            index for index, value in enumerate(geometry_types)
+            if value in (PointType.SOURCE, PointType.DETECTOR)
+        ]
+        if len(optodes) != len(optode_indices):
+            raise ValueError(
+                "BIDS optodes.tsv source/detector row count does not match "
+                "SNIRF probe geometry"
+            )
 
     position_columns = ["x", "y"]
     if geo.sizes["pos"] == 3:
@@ -1007,12 +1050,59 @@ def _apply_bids_optodes_tsv(
         else:
             raise ValueError(f"Unsupported BIDS optode type: {value}")
 
+    if geometry_types is None:
+        geo = geo.pint.to(units.millimeter).copy(
+            data=positions * units.millimeter
+        )
+        rec.geo3d = geo.assign_coords(
+            label=("label", optodes["name"].astype(str).tolist()),
+            type=("label", point_types),
+        )
+        return
+
+    expected_counts = {
+        PointType.SOURCE: sum(value == PointType.SOURCE for value in geometry_types),
+        PointType.DETECTOR: sum(value == PointType.DETECTOR for value in geometry_types),
+    }
+    positions_by_geometry = geo.pint.to(units.millimeter).pint.magnitude.copy()
+    labels = geo.label.astype(str).values.tolist()
+    updated_types = list(geometry_types)
+    row_types = [value.lower() for value in optodes["type"].astype(str)]
+    row_indices_by_type = {
+        "source": [index for index, value in enumerate(row_types) if value == "source"],
+        "detector": [index for index, value in enumerate(row_types) if value == "detector"],
+    }
+    geometry_indices_by_type = {
+        PointType.SOURCE: [
+            index for index, value in enumerate(geometry_types)
+            if value == PointType.SOURCE
+        ],
+        PointType.DETECTOR: [
+            index for index, value in enumerate(geometry_types)
+            if value == PointType.DETECTOR
+        ],
+    }
+    for kind, point_type in (
+        ("source", PointType.SOURCE),
+        ("detector", PointType.DETECTOR),
+    ):
+        row_indices = row_indices_by_type[kind]
+        geometry_indices = geometry_indices_by_type[point_type]
+        if len(row_indices) != expected_counts[point_type]:
+            raise ValueError(
+                f"BIDS optodes.tsv {kind} count does not match SNIRF probe geometry"
+            )
+        for geometry_index, row_index in zip(geometry_indices, row_indices):
+            positions_by_geometry[geometry_index] = positions[row_index]
+            labels[geometry_index] = str(optodes.iloc[row_index]["name"])
+            updated_types[geometry_index] = point_type
+
     geo = geo.pint.to(units.millimeter).copy(
-        data=positions * units.millimeter
+        data=positions_by_geometry * units.millimeter
     )
     rec.geo3d = geo.assign_coords(
-        label=("label", optodes["name"].astype(str).tolist()),
-        type=("label", point_types),
+        label=("label", labels),
+        type=("label", updated_types),
     )
 
 

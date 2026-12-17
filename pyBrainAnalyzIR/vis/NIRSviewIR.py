@@ -4,7 +4,8 @@ Usage
 -----
     from pyBrainAnalyzIR.vis.NIRSviewIR import NIRSviewIR
 
-    NIRSviewIR(dataset)
+    NIRSviewIR()          # open an empty session
+    NIRSviewIR(dataset)    # open an existing DataSet
 
 By default, this returns immediately and integrates Qt's event loop with a
 Jupyter/IPython kernel. In a standalone script, pass ``block=True`` to run
@@ -39,7 +40,9 @@ import matplotlib.pyplot as plt
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 
-from PySide6.QtCore import Qt, QSortFilterProxyModel, QModelIndex, QEventLoop
+from PySide6.QtCore import (
+    Qt, QSortFilterProxyModel, QModelIndex, QEventLoop, QThread, Signal,
+)
 from PySide6.QtGui import QActionGroup, QCursor, QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -158,7 +161,9 @@ def _pipeline_status_output(callback):
             stderr.flush()
 
 
-SUBJECT_KEYS = ("subject", "subj", "subjID", "subjectID", "ID", "name")
+SUBJECT_KEYS = (
+    "subject", "subj", "subjID", "subjectID", "ID", "name", "participant_id",
+)
 
 #: Alternative meta_data names for each tree level, in order of preference.
 #: Matching is case-insensitive.
@@ -174,7 +179,7 @@ def _meta_lookup(rec: Any, keys: tuple) -> Optional[str]:
         lowered.setdefault(str(actual_key).strip().lower(), value)
     for key in keys:
         value = lowered.get(key.lower())
-        if value is not None and _to_display_str(value).strip() != "":
+        if has_meaningful_value(value):
             return _to_display_str(value).strip()
     return None
 
@@ -191,9 +196,9 @@ def _session_label(rec: Any) -> Optional[str]:
     return _meta_lookup(rec, SESSION_KEYS)
 
 
-def _build_labels(dataset: Any) -> List[str]:
+def _build_labels(dataset: Any, subject_names: Optional[List[Optional[str]]] = None) -> List[str]:
     """Label each recording by subject, disambiguating repeats with a file index."""
-    names = [_subject_label(rec) for rec in dataset.dataset]
+    names = subject_names or [_subject_label(rec) for rec in dataset.dataset]
     counts = {}
     for name in names:
         if name is not None:
@@ -339,6 +344,29 @@ def _pick_values_dialog(parent: QWidget, title: str, all_values: List[str],
     return {cb.text() for cb in checkboxes if cb.isChecked()}
 
 
+class _BidsDatasetLoader(QThread):
+    progress = Signal(int, int, str)
+    loaded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, folder: str, include_derivatives: bool, parent=None):
+        super().__init__(parent)
+        self.folder = folder
+        self.include_derivatives = include_derivatives
+
+    def run(self) -> None:
+        try:
+            loaded_dataset = read_bids_dataset(
+                self.folder,
+                include_derivatives=self.include_derivatives,
+                progress_callback=self.progress.emit,
+            )
+        except Exception as exc:
+            self.failed.emit(str(exc))
+        else:
+            self.loaded.emit(loaded_dataset)
+
+
 class NIRSviewIRWindow(QMainWindow):
     def __init__(
         self,
@@ -351,7 +379,13 @@ class NIRSviewIRWindow(QMainWindow):
         self.resize(1200, 700)
 
         self.dataset = dataset if dataset is not None else dataset_module.DataSet()
+        self._hierarchy_roles: Dict[str, str] = {}
         self.plot_on_scalp = plot_on_scalp
+        self._keep_global_scale = True
+        self._visible_subtypes_by_key: Dict[str, set[str]] = {}
+        self._known_subtypes_by_key: Dict[str, set[str]] = {}
+        self._global_y_limits = None
+        self._bids_loader: _BidsDatasetLoader | None = None
         self.rec = None
         self.data = None
         self.mllines = []
@@ -386,10 +420,14 @@ class NIRSviewIRWindow(QMainWindow):
 
         # File menu
         file_menu = menu_bar.addMenu("File")
-        file_menu.addAction("New Session").triggered.connect(self._new_session)
-        file_menu.addAction("Load Session").triggered.connect(self._load_session)
-        file_menu.addAction("Save Session").triggered.connect(self._save_session)
-        file_menu.addAction("Load File").triggered.connect(self._load_files)
+        self._new_session_action = file_menu.addAction("New Session")
+        self._new_session_action.triggered.connect(self._new_session)
+        self._load_session_action = file_menu.addAction("Load Session")
+        self._load_session_action.triggered.connect(self._load_session)
+        self._save_session_action = file_menu.addAction("Save Session")
+        self._save_session_action.triggered.connect(self._save_session)
+        self._load_files_action = file_menu.addAction("Load File")
+        self._load_files_action.triggered.connect(self._load_files)
         file_menu.addAction("Exit").triggered.connect(self._exit_application)
 
         # Edit Data menu
@@ -636,6 +674,11 @@ class NIRSviewIRWindow(QMainWindow):
         self._pipeline_progress.setFormat("GLM %v/%m (%p%)")
         self._pipeline_progress.hide()
         self._status_bar.addPermanentWidget(self._pipeline_progress)
+        self._bids_load_progress = QProgressBar(self)
+        self._bids_load_progress.setFixedWidth(180)
+        self._bids_load_progress.setFormat("BIDS %p%")
+        self._bids_load_progress.hide()
+        self._status_bar.addPermanentWidget(self._bids_load_progress)
         self._status_bar.showMessage("Ready.")
 
         self.file_tree.itemSelectionChanged.connect(self._on_file_selection_changed)
@@ -648,6 +691,7 @@ class NIRSviewIRWindow(QMainWindow):
             self._select_row(0)
             self._on_file_changed(0)
         else:
+            self._show_empty_plot()
             self._update_summary(-1)
 
     # ------------------------------------------------------------------ slots
@@ -661,6 +705,7 @@ class NIRSviewIRWindow(QMainWindow):
     def _ensure_dataset(self) -> None:
         if self.dataset is None or not hasattr(self.dataset, "dataset"):
             self.dataset = dataset_module.DataSet()
+            self._hierarchy_roles = {}
 
     def _append_dataset(self, new_dataset: Any) -> int:
         self._ensure_dataset()
@@ -723,6 +768,8 @@ class NIRSviewIRWindow(QMainWindow):
         self._set_status("New session ready.")
 
     def _load_session(self) -> None:
+        if self._bids_loader is not None and self._bids_loader.isRunning():
+            return
         folder = QFileDialog.getExistingDirectory(
             self, "Load BIDS Session", "", QFileDialog.ShowDirsOnly
         )
@@ -740,19 +787,62 @@ class NIRSviewIRWindow(QMainWindow):
                 QMessageBox.Yes,
             ) == QMessageBox.Yes
 
-        self._set_status(f"Loading BIDS session from {folder}...")
-        try:
-            loaded_dataset = read_bids_dataset(
-                folder, include_derivatives=include_derivatives
+        self._status_bar.showMessage("Searching for BIDS recordings...")
+        self._status_bar.setToolTip("")
+        self._bids_load_progress.setRange(0, 0)
+        self._bids_load_progress.show()
+        for action in (
+            self._new_session_action,
+            self._load_session_action,
+            self._save_session_action,
+            self._load_files_action,
+        ):
+            action.setEnabled(False)
+        loader = _BidsDatasetLoader(folder, include_derivatives, self)
+        self._bids_loader = loader
+        loader.progress.connect(self._update_bids_load_progress)
+        loader.loaded.connect(self._on_bids_load_succeeded)
+        loader.failed.connect(self._on_bids_load_failed)
+        loader.finished.connect(self._on_bids_loader_finished)
+        loader.finished.connect(loader.deleteLater)
+        loader.start()
+
+    def _update_bids_load_progress(self, done: int, total: int, current_file: str) -> None:
+        self._bids_load_progress.setRange(0, max(total, 1))
+        self._bids_load_progress.setValue(done)
+        if current_file:
+            self._status_bar.showMessage(
+                f"Loading BIDS recordings: {min(done + 1, total)} / {total}"
             )
+        else:
+            self._status_bar.showMessage(f"Loaded BIDS recordings: {done} / {total}")
+        self._status_bar.setToolTip(current_file)
+
+    def _on_bids_load_succeeded(self, loaded_dataset: Any) -> None:
+        try:
             added = self._append_dataset(loaded_dataset)
             self._refresh_labels(preferred_row=max(len(self.dataset.dataset) - added, 0))
             if added:
                 self._mark_dataset_changed()
-            self._set_status(f"Loaded {added} recording(s) from BIDS session.")
+            self._status_bar.showMessage(f"Loaded {added} recording(s) from BIDS session.")
         except Exception as exc:
-            QMessageBox.critical(self, "Load Session", f"Failed to load BIDS session:\n{exc}")
-            self._set_status("BIDS session load failed.")
+            self._on_bids_load_failed(str(exc))
+
+    def _on_bids_load_failed(self, message: str) -> None:
+        QMessageBox.critical(self, "Load Session", f"Failed to load BIDS session:\n{message}")
+        self._status_bar.showMessage("BIDS session load failed.")
+
+    def _on_bids_loader_finished(self) -> None:
+        self._bids_load_progress.hide()
+        self._status_bar.setToolTip("")
+        for action in (
+            self._new_session_action,
+            self._load_session_action,
+            self._save_session_action,
+            self._load_files_action,
+        ):
+            action.setEnabled(True)
+        self._bids_loader = None
 
     def _save_session(self) -> None:
         self._ensure_dataset()
@@ -789,6 +879,10 @@ class NIRSviewIRWindow(QMainWindow):
         try:
             for path in paths:
                 for rec in read_snirf(path):
+                    if getattr(rec, "meta_data", None) is None:
+                        rec.meta_data = {}
+                    if _subject_label(rec) is None:
+                        rec.meta_data["participant_id"] = Path(path).stem
                     self.dataset.import_data(rec)
                     loaded_count += 1
             self._refresh_labels(preferred_row=start_row)
@@ -1094,12 +1188,22 @@ class NIRSviewIRWindow(QMainWindow):
                 target_row = self._current_row()
                 if target_row >= 0:
                     remove_action = menu.addAction("Remove Recording...")
+            menu.addSeparator()
+            collapse_action = menu.addAction("Collapse All")
+            expand_action = menu.addAction("Expand All")
+        else:
+            collapse_action = None
+            expand_action = None
 
         chosen = menu.exec(widget.mapToGlobal(pos))
         if chosen == edit_action:
             self.edit_demographics()
         elif remove_action is not None and chosen == remove_action:
             self._remove_recording(target_row)
+        elif chosen == collapse_action:
+            self.file_tree.collapseAll()
+        elif chosen == expand_action:
+            self.file_tree.expandAll()
 
     def edit_demographics(self) -> None:
         """Edit the dataset demographics table and write the result back."""
@@ -1113,9 +1217,15 @@ class NIRSviewIRWindow(QMainWindow):
         # Pass the dataset itself (not a plain list of rows) so dataset-aware
         # actions such as "Add Additional BIDS Variables" behave exactly as they
         # do when the manager is launched from a notebook.
-        editor = DemographicsManager(self.dataset, self)
+        editor = DemographicsManager(
+            self.dataset, self, hierarchy_roles=self._hierarchy_roles,
+        )
         editor.setWindowTitle("Edit Demographics")
         editor.exec()
+        self._hierarchy_roles = {
+            role: column for role, column in editor.hierarchy_roles.items()
+            if column in editor._columns
+        }
 
         # `DemographicsManager` writes back to `self.dataset` on both Done and
         # window close, so the edits are applied either way.
@@ -1160,34 +1270,53 @@ class NIRSviewIRWindow(QMainWindow):
     def _populate_file_tree(self) -> None:
         """Rebuild the recordings tree grouped by group / subject / session.
 
-        Levels that no recording provides are skipped entirely, and when no
-        subject naming is found at all the tree degrades to one flat branch per
-        file. Each leaf carries its recording index in `RECORDING_INDEX_ROLE`.
+        Group and session levels are skipped when unavailable. A subject level
+        is always shown, using participant/file names when no subject alias is
+        available. Each leaf carries its recording index in
+        `RECORDING_INDEX_ROLE`.
         """
         recordings = list(getattr(self.dataset, "dataset", []))
         self.file_tree.clear()
         if not recordings:
             return
 
-        labels = _build_labels(self.dataset)
+        group_names = [
+            self._hierarchy_label(rec, "group", GROUP_KEYS) for rec in recordings
+        ]
+        subject_names = [
+            self._hierarchy_label(rec, "subject", SUBJECT_KEYS)
+            or _meta_lookup(rec, SUBJECT_KEYS)
+            or f"recording {index + 1}"
+            for index, rec in enumerate(recordings)
+        ]
+        session_names = [
+            self._hierarchy_label(rec, "session", SESSION_KEYS)
+            for rec in recordings
+        ]
+        labels = _build_labels(self.dataset, subject_names)
 
         levels = []
-        if any(_group_label(rec) is not None for rec in recordings):
-            levels.append(_group_label)
-        if any(_subject_label(rec) is not None for rec in recordings):
-            levels.append(_subject_label)
-            if any(_session_label(rec) is not None for rec in recordings):
-                levels.append(_session_label)
+        if any(name is not None for name in group_names):
+            levels.append(group_names)
+        levels.append(subject_names)
+        if any(name is not None for name in session_names):
+            levels.append(session_names)
 
         for index, rec in enumerate(recordings):
             parent = self.file_tree.invisibleRootItem()
             for level in levels:
-                parent = self._child_named(parent, level(rec) or "<unknown>")
+                parent = self._child_named(parent, level[index] or "<unknown>")
             label = labels[index] if index < len(labels) else f"recording {index}"
             leaf = QTreeWidgetItem(parent, [label])
             leaf.setData(0, RECORDING_INDEX_ROLE, index)
 
         self.file_tree.expandAll()
+
+    def _hierarchy_label(self, rec: Any, role: str, aliases: tuple) -> Optional[str]:
+        column = self._hierarchy_roles.get(role)
+        if column is not None:
+            return _meta_lookup(rec, (column,))
+        return _meta_lookup(rec, aliases)
 
     @staticmethod
     def _child_named(parent: QTreeWidgetItem, name: str) -> QTreeWidgetItem:
@@ -1329,13 +1458,21 @@ class NIRSviewIRWindow(QMainWindow):
             self.type_selector.blockSignals(True)
             self.type_selector.clear()
             self.type_selector.blockSignals(False)
-            self.figure.clear()
-            self.ax_probe = self.figure.add_subplot(1, 2, 1)
-            self.ax_ts = self.figure.add_subplot(1, 2, 2)
-            self.ax_probe.set_position([0.02, 0.05, 0.22, 0.9])
-            self.ax_ts.set_position([0.32, 0.12, 0.64, 0.8])
-            self.canvas.draw_idle()
+            self._show_empty_plot()
             self._update_summary(-1)
+
+    def _show_empty_plot(self) -> None:
+        """Display a plain white plotting area when no recording is selected."""
+        self.figure.clear()
+        self.figure.patch.set_facecolor("white")
+        self.ax_probe = self.figure.add_subplot(1, 2, 1)
+        self.ax_ts = self.figure.add_subplot(1, 2, 2)
+        self.ax_probe.set_position([0.02, 0.05, 0.22, 0.9])
+        self.ax_ts.set_position([0.32, 0.12, 0.64, 0.8])
+        for axes in (self.ax_probe, self.ax_ts):
+            axes.set_facecolor("white")
+            axes.set_axis_off()
+        self.canvas.draw_idle()
 
     def _on_file_selection_changed(self) -> None:
         row = self._current_row()
@@ -1381,6 +1518,9 @@ class NIRSviewIRWindow(QMainWindow):
 
     def _on_click(self, event) -> None:
         if self._right_stack.currentIndex() != 0:
+            return
+        if event.button == 3 and event.inaxes is self.ax_ts:
+            self._show_timecourse_menu()
             return
         if event.inaxes is not self.ax_probe:
             return
@@ -1463,6 +1603,66 @@ class NIRSviewIRWindow(QMainWindow):
         """Context menu toggling the probe drawing between the 10-20 view and the 2D probe."""
         self._build_probe_view_menu().exec(QCursor.pos())
 
+    def _build_timecourse_menu(self) -> QMenu:
+        menu = QMenu(self)
+        scale_action = menu.addAction("Keep global scale")
+        scale_action.setCheckable(True)
+        scale_action.setChecked(self._keep_global_scale)
+        scale_action.toggled.connect(self._set_keep_global_scale)
+        menu.addSeparator()
+
+        data = self.data
+        if data is not None and "channel" in data.dims:
+            key = self.type_selector.currentText()
+            available_subtypes = self._available_timecourse_subtypes(data)
+            visible_subtypes = self._initialize_timecourse_subtypes(
+                key, available_subtypes
+            )
+            for subtype in sorted(available_subtypes):
+                action = menu.addAction(subtype or "Default")
+                action.setCheckable(True)
+                action.setChecked(subtype in visible_subtypes)
+                action.toggled.connect(
+                    lambda checked, value=subtype: self._set_subtype_visible(value, checked)
+                )
+        return menu
+
+    def _show_timecourse_menu(self) -> None:
+        self._build_timecourse_menu().exec(QCursor.pos())
+
+    def _set_keep_global_scale(self, keep: bool) -> None:
+        self._keep_global_scale = bool(keep)
+        self._update_timecourse_ylim()
+        self.canvas.draw_idle()
+
+    def _set_subtype_visible(self, subtype: str, visible: bool) -> None:
+        key = self.type_selector.currentText()
+        enabled = self._visible_subtypes_by_key.setdefault(key, set())
+        if visible:
+            enabled.add(subtype)
+        else:
+            enabled.discard(subtype)
+        self._update_timecourse()
+        self.canvas.draw_idle()
+
+    def _update_timecourse_ylim(self) -> None:
+        if self._keep_global_scale:
+            limits = self._global_y_limits
+        else:
+            finite = [
+                np.asarray(line.get_ydata(), dtype=float)
+                for line in self._ts_lines
+            ]
+            finite = [values[np.isfinite(values)] for values in finite]
+            finite = [values for values in finite if values.size]
+            limits = (
+                (min(float(values.min()) for values in finite),
+                 max(float(values.max()) for values in finite))
+                if finite else None
+            )
+        if limits is not None:
+            self.ax_ts.set_ylim(*limits)
+
     def _on_stats_click(self, event) -> None:
         if event.button == 3 and self._current_stats_obj is not None:
             self._show_probe_view_menu()
@@ -1490,17 +1690,54 @@ class NIRSviewIRWindow(QMainWindow):
 
     def _channel_components(self, selchann):
         data = self.data
-        if hasattr(data, "wavelength"):
-            wl = to_string(data.wavelength)
-            return [(data.sel(channel=selchann, wavelength=wl[-1]), "-", f"{wl[-1]}nm"),
-                    (data.sel(channel=selchann, wavelength=wl[0]), "--", f"{wl[0]}nm")]
-        return [(data.sel(channel=selchann, chromo="HbO"), "-", "HbO"),
-                (data.sel(channel=selchann, chromo="HbR"), "--", "HbR")]
+        if "wavelength" in data.dims:
+            subtypes = [
+                (value, f"{value}nm")
+                for value in reversed(data.wavelength.values)
+            ]
+            dimension = "wavelength"
+        elif "chromo" in data.dims:
+            subtypes = [(value, str(value)) for value in data.chromo.values]
+            dimension = "chromo"
+        else:
+            return [(data.sel(channel=selchann), "-", "")]
+
+        styles = ("-", "--", ":", "-.")
+        return [
+            (
+                data.sel(channel=selchann, **{dimension: value}),
+                styles[index % len(styles)],
+                label,
+            )
+            for index, (value, label) in enumerate(subtypes)
+        ]
+
+    def _available_timecourse_subtypes(self, data) -> set[str]:
+        return {
+            comp
+            for _, _, comp in self._channel_components(to_string(data.channel[0]))
+        }
+
+    def _initialize_timecourse_subtypes(
+        self, key: str, available_subtypes: set[str]
+    ) -> set[str]:
+        known_subtypes = self._known_subtypes_by_key.setdefault(key, set())
+        visible_subtypes = self._visible_subtypes_by_key.setdefault(
+            key, set(available_subtypes)
+        )
+        visible_subtypes.update(available_subtypes - known_subtypes)
+        known_subtypes.update(available_subtypes)
+        return visible_subtypes
 
     def _update_timecourse(self) -> None:
         data = self.data
         if data is None or not self.mllines:
             return
+
+        key = self.type_selector.currentText()
+        visible_subtypes = self._initialize_timecourse_subtypes(
+            key, self._available_timecourse_subtypes(data)
+        )
 
         for line in self._ts_lines:
             line.remove()
@@ -1517,6 +1754,8 @@ class NIRSviewIRWindow(QMainWindow):
                 else linecolors[(k + 1) % len(linecolors)] if multi else None
             )
             for j, (series, style, comp) in enumerate(self._channel_components(selchann)):
+                if comp not in visible_subtypes:
+                    continue
                 color = chancolor if multi or self._roi_geometry is not None else ("r" if j == 0 else "b")
                 label = f"{selchann} {comp}" if multi or self._roi_geometry is not None else comp
                 line, = self.ax_ts.plot(data.time, series, linestyle=style,
@@ -1544,20 +1783,23 @@ class NIRSviewIRWindow(QMainWindow):
         for legend in self._ts_legends.values():
             if legend is not None:
                 legend.remove()
-        self._ts_legends["channels"] = self.ax_ts.legend(
-            handles=handles, loc="upper right", fontsize=8
+        self._ts_legends["channels"] = (
+            self.ax_ts.legend(handles=handles, loc="upper right", fontsize=8)
+            if handles else None
         )
         if self._stim_handles:
             self._ts_legends["stim"] = self.ax_ts.legend(
                 handles=self._stim_handles, loc="lower right"
             )
-            self.ax_ts.add_artist(self._ts_legends["channels"])
+            if self._ts_legends["channels"] is not None:
+                self.ax_ts.add_artist(self._ts_legends["channels"])
 
         if multi:
             kind = "regions" if self._roi_geometry is not None else "channels"
             self.ax_ts.set_title(f"{len(names)} {kind}: " + ", ".join(names), fontsize=9)
         else:
             self.ax_ts.set_title(names[0] if names else "")
+        self._update_timecourse_ylim()
 
     def _draw(self, key: str, show_stim: bool = True) -> None:
         rec = self.rec
@@ -1582,6 +1824,7 @@ class NIRSviewIRWindow(QMainWindow):
         for button in self._roi_buttons:
             button.disconnect_events()
         self._roi_buttons = []
+        self._global_y_limits = None
         self.figure.clear()
         self.ax_probe = self.figure.add_subplot(1, 2, 1)
         self.ax_ts = self.figure.add_subplot(1, 2, 2)
@@ -1618,11 +1861,13 @@ class NIRSviewIRWindow(QMainWindow):
         values = data.to_numpy()
         finite = values[np.isfinite(values)]
         if not finite.size:
+            self._global_y_limits = None
             self.ax_ts.text(0.5, 0.5, "No valid samples", ha="center", transform=self.ax_ts.transAxes)
             self._set_status(f"No valid samples in {key}.")
             self.canvas.draw_idle()
             return
         vmin, vmax = float(finite.min()), float(finite.max())
+        self._global_y_limits = (vmin, vmax)
 
         stim = getattr(rec, "stim", None)
         if show_stim and stim is not None and len(stim) > 0:
@@ -1643,7 +1888,6 @@ class NIRSviewIRWindow(QMainWindow):
 
         self.ax_ts.set_xlabel("time / s")
         self.ax_ts.set_ylabel(f"{key} / a.u.")
-        self.ax_ts.set_ylim(vmin, vmax)
         self.ax_ts.set_xlim(float(data.time.min()), float(data.time.max()))
 
         self.canvas.draw_idle()
@@ -2064,16 +2308,18 @@ def _active_ipython():
 
 
 def NIRSviewIR(
-    dataset: Any,
+    dataset: Any = None,
     block: Optional[bool] = False,
     plot_on_scalp: bool = True,
 ) -> "NIRSviewIRWindow":
-    """Open the interactive browser for a :class:`~pyBrainAnalyzIR.dataclasses.dataset.DataSet`.
+    """Open the interactive browser, optionally initialized with a DataSet.
 
     The window lets users review recordings, analysis results, and dataset
-    metadata. The default returns the window immediately, which is convenient
-    in a notebook; ``block=True`` waits until the window closes when launching
-    from a standalone script. ``plot_on_scalp`` controls the probe display.
+    metadata. If ``dataset`` is omitted, an empty session opens and data can be
+    loaded from the File menu. The default returns the window immediately,
+    which is convenient in a notebook; ``block=True`` waits until the window
+    closes when launching from a standalone script. ``plot_on_scalp`` controls
+    the probe display.
     ROI time courses have region-selection buttons. ROI statistics show beta/SE
     bars with fixed color keys; select ``Group: <name>`` for dataset-level results.
 

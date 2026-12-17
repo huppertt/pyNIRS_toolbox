@@ -464,6 +464,21 @@ class DictTableEditor(QDialog):
         assign_action = menu.addAction("Assign All Values...")
         fill_action = menu.addAction("Fill Missing Values...")
         stats_action = menu.addAction("Show Statistics")
+        role_actions = {}
+        hierarchy_roles = getattr(self, "hierarchy_roles", None)
+        categorical_columns = getattr(self, "_hierarchy_categorical_columns", set())
+        column_name = self._columns[col]
+        if hierarchy_roles is not None and column_name in categorical_columns:
+            menu.addSeparator()
+            for role, label in (
+                ("group", "Group"),
+                ("subject", "Subject"),
+                ("session", "Session"),
+            ):
+                role_action = menu.addAction(f"Assign as {label} label")
+                role_action.setCheckable(True)
+                role_action.setChecked(hierarchy_roles.get(role) == column_name)
+                role_actions[role_action] = role
         action = menu.exec_(self.table.horizontalHeader().mapToGlobal(pos))
         if action == rename_action:
             self._rename_column(col)
@@ -477,6 +492,10 @@ class DictTableEditor(QDialog):
             self._fill_missing(col)
         elif action == stats_action:
             self._show_statistics(col)
+        elif action in role_actions:
+            self._assign_hierarchy_role(
+                role_actions[action], self._columns[col]
+            )
 
     def _find_replace_column(self, col: int) -> None:
         """Replace exact matching cell values in one column."""
@@ -1022,15 +1041,63 @@ def edit_dict_table(data: Union[List[Dict[str, Any]], pd.DataFrame]) -> Union[Li
 class DemographicsManager(DictTableEditor):
     """Dialog that applies edited rows to every recording in a DataSet."""
 
-    def __init__(self, dataset: Any, parent: Optional[QWidget] = None):
+    def __init__(
+        self,
+        dataset: Any,
+        parent: Optional[QWidget] = None,
+        hierarchy_roles: Optional[Dict[str, str]] = None,
+    ):
         self.dataset = dataset
         rows = self._rows_from_dataset(dataset)
         super().__init__(rows, parent)
         self.setWindowTitle("Demographics Manager")
+        self.hierarchy_roles = dict(hierarchy_roles or {})
+        self._hierarchy_categorical_columns = {
+            column for column in self._columns
+            if rows and all(
+                column in row and isinstance(row[column], str) for row in rows
+            )
+        }
         self.column_units = self._units_from_rows(rows)
         self.column_descriptions = self._descriptions_from_dataset(dataset)
         self._refresh_header_tooltips()
         self._refresh_unit_display()
+
+    def _assign_hierarchy_role(self, role: str, column: str) -> None:
+        if role not in {"group", "subject", "session"}:
+            return
+        if column not in self._hierarchy_categorical_columns:
+            return
+        self.hierarchy_roles = {
+            current_role: current_column
+            for current_role, current_column in self.hierarchy_roles.items()
+            if current_column != column and current_role != role
+        }
+        self.hierarchy_roles[role] = column
+
+    def _rename_column(self, col: int) -> None:
+        old_name = self._columns[col]
+        super()._rename_column(col)
+        new_name = self._columns[col]
+        if new_name == old_name:
+            return
+        if old_name in self._hierarchy_categorical_columns:
+            self._hierarchy_categorical_columns.remove(old_name)
+            self._hierarchy_categorical_columns.add(new_name)
+        self.hierarchy_roles = {
+            role: new_name if column == old_name else column
+            for role, column in self.hierarchy_roles.items()
+        }
+
+    def _remove_column(self, col: int) -> None:
+        old_name = self._columns[col]
+        super()._remove_column(col)
+        if old_name not in self._columns:
+            self._hierarchy_categorical_columns.discard(old_name)
+            self.hierarchy_roles = {
+                role: column for role, column in self.hierarchy_roles.items()
+                if column != old_name
+            }
 
     @staticmethod
     def _units_from_rows(rows: List[Dict[str, Any]]) -> Dict[str, Any]:

@@ -12,11 +12,13 @@ import xarray as xr
 
 pytest.importorskip("cedalion")
 
+from pyBrainAnalyzIR.dataclasses.dataset import DataSet  # noqa: E402
 from pyBrainAnalyzIR.dataclasses.options_variables import (  # noqa: E402
     OptionsDict,
     OptionVariable,
 )
 from pyBrainAnalyzIR.testing.simulations import simData  # noqa: E402
+from pyBrainAnalyzIR.pipelines.pipeline import cedalion_module  # noqa: E402
 import pyBrainAnalyzIR.pipelines.modules.events as events        # noqa: E402
 import pyBrainAnalyzIR.pipelines.modules.filters as filters      # noqa: E402
 import pyBrainAnalyzIR.pipelines.modules.glm as glm              # noqa: E402
@@ -27,6 +29,50 @@ import pyBrainAnalyzIR.pipelines.modules.utilities as util      # noqa: E402
 import pyBrainAnalyzIR.pipelines.modules.data_masking as masks   # noqa: E402
 
 pytestmark = pytest.mark.requires_cedalion
+
+
+@pytest.mark.parametrize("dataset_scope", [False, True])
+@pytest.mark.parametrize("invalid_amplitude", [-1, 0])
+def test_pipeline_replaces_negative_raw_amplitudes_with_nan(
+    simulated_recording, dataset_scope, invalid_amplitude
+):
+    import numpy as np
+
+    recording, _ = simulated_recording
+    recording["amp"] = recording["amp"].copy()
+    original = recording["amp"].values.copy()
+    recording["amp"].values[0, 0, 0] = invalid_amplitude
+    expected = recording["amp"].values.copy()
+    data = DataSet([recording]) if dataset_scope else recording
+
+    class CheckAmplitudes(cedalion_module):
+        def _runlocal(self, rec):
+            assert np.isnan(recording["amp"].values[0, 0, 0])
+            return rec
+
+    output = CheckAmplitudes().run(data)
+
+    assert output is data
+    assert np.isnan(recording["amp"].values[0, 0, 0])
+    assert np.array_equal(
+        recording["amp"].values[expected > 0], original[expected > 0]
+    )
+
+
+def test_tddr_preserves_missing_samples_without_svd_failure(simulated_recording):
+    import numpy as np
+
+    recording, _ = simulated_recording
+    data = recording["amp"].copy()
+    data.values[0, 0, 0] = np.nan
+    recording["od"] = data
+
+    output = mc.TDDR().run(recording)
+
+    assert np.isnan(output["od"].values[0, 0, 0])
+    expected_finite = np.ones(data.shape, dtype=bool)
+    expected_finite[0, 0, 0] = False
+    assert np.array_equal(np.isfinite(output["od"].values), expected_finite)
 
 
 #: every concrete pipeline module shipped by the package

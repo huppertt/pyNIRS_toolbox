@@ -663,11 +663,14 @@ def stage_bids_export(
     overwrite: Iterable[Path] = (),
     delete: Iterable[Path] = (),
     extra_files: dict[str, str] | None = None,
+    obsolete_extra_files: Iterable[str] = (),
 ) -> BidsExportPlan:
     """Write every sidecar into ``staging`` and work out the SNIRF file operations.
 
     All recordings are saved, including those marked ``exclude``. The exclusion
     flag is stored per recording in ``scans.tsv`` for use during analysis.
+    ``obsolete_extra_files`` queues previously managed stimulus-rule JSON files
+    for deletion as part of the same confirmed plan.
 
     Raises ``ValueError`` for duplicate targets or a size conflict that is not
     listed in ``overwrite`` (see :func:`find_snirf_conflicts`).
@@ -683,6 +686,27 @@ def stage_bids_export(
     if any(not path.is_relative_to(root.resolve()) for path in deleted):
         raise ValueError("Deletion must stay inside the BIDS folder")
     plan.deletions.extend(sorted(deleted))
+    for name in obsolete_extra_files:
+        relative = Path(name)
+        target = root / relative
+        if (
+            relative.is_absolute() or ".." in relative.parts or relative.suffix != ".json"
+            or not target.resolve().is_relative_to((root / "analysis/bids_import/stimulus_rules").resolve())
+            or name in (extra_files or {})
+        ):
+            raise ValueError("Only obsolete stimulus rule JSON files may be removed.")
+        if target.is_file():
+            aliases = [
+                root / staged_name for staged_name in (extra_files or {})
+                if Path(staged_name).as_posix().casefold() == relative.as_posix().casefold()
+                and _same_file(target, root / staged_name)
+            ]
+            if aliases:
+                # Buffer case-only renames on case-insensitive filesystems.
+                if target != aliases[0]:
+                    plan.sidecar_moves.append((target, aliases[0]))
+            else:
+                plan.deletions.append(target)
     targets: dict[Path, BidsExportRecording] = {}
     for recording in recordings:
         target = bids_target(root, recording.demographics)

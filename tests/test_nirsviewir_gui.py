@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib
+import time
 from collections import OrderedDict
 
 import pytest
@@ -12,8 +13,8 @@ import xarray as xr
 pytest.importorskip("PySide6.QtWidgets")
 pytest.importorskip("cedalion")
 
-from PySide6.QtCore import Qt  # noqa: E402
-from PySide6.QtWidgets import QDialog, QMenuBar, QMessageBox  # noqa: E402
+from PySide6.QtCore import QPoint, Qt  # noqa: E402
+from PySide6.QtWidgets import QApplication, QDialog, QMenuBar, QMessageBox  # noqa: E402
 
 from pyBrainAnalyzIR.dataclasses.dataset import DataSet  # noqa: E402
 from pyBrainAnalyzIR.vis.bids_info_manager import BidsInfoManager  # noqa: E402
@@ -37,6 +38,29 @@ def _file_menu(window):
         if action.text() == "File":
             return action.menu()
     raise AssertionError("File menu not found")
+
+
+def _wait_for_bids_load(window, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while window._bids_loader is not None and time.monotonic() < deadline:
+        QApplication.processEvents()
+        time.sleep(0.001)
+    QApplication.processEvents()
+    assert window._bids_loader is None, "BIDS loading did not finish."
+
+
+def test_nirsviewir_opens_empty_session_without_dataset(monkeypatch, qt_app):
+    monkeypatch.setattr(nirsview, "_active_ipython", lambda: None)
+
+    window = nirsview.NIRSviewIR()
+
+    assert isinstance(window.dataset, DataSet)
+    assert window.dataset.dataset == []
+    assert all(not axes.axison for axes in (window.ax_probe, window.ax_ts))
+    assert window.figure.get_facecolor() == (1.0, 1.0, 1.0, 1.0)
+    assert all(axes.get_facecolor() == (1.0, 1.0, 1.0, 1.0)
+               for axes in (window.ax_probe, window.ax_ts))
+    window.close()
 
 
 @pytest.fixture
@@ -105,6 +129,42 @@ def test_roi_timecourses_embedded_buttons_and_switching(roi_dataset):
     window.type_selector.setCurrentText("amp_roi")
     assert len(window.figure.axes) == 4
     assert len(window._roi_buttons) == 2
+    window.close()
+
+
+def test_timecourse_context_menu_controls_subtypes_and_scale(roi_dataset):
+    window = nirsview.NIRSviewIRWindow(roi_dataset)
+    window.type_selector.setCurrentText("amp_roi")
+
+    menu = window._build_timecourse_menu()
+    actions = {action.text(): action for action in menu.actions() if not action.isSeparator()}
+    assert actions["Keep global scale"].isChecked()
+    assert actions["HbO"].isChecked()
+    assert actions["HbR"].isChecked()
+    data = window.data
+    finite = data.to_numpy()
+    finite = finite[np.isfinite(finite)]
+    np.testing.assert_allclose(window.ax_ts.get_ylim(), [finite.min(), finite.max()])
+
+    actions["HbR"].trigger()
+    assert len(window._ts_lines) == 1
+    assert window._ts_lines[0].get_label() == "HbO"
+    np.testing.assert_allclose(window.ax_ts.get_ylim(), [finite.min(), finite.max()])
+    window._update_timecourse()
+    assert len(window._ts_lines) == 1
+
+    actions = {
+        action.text(): action
+        for action in window._build_timecourse_menu().actions()
+        if not action.isSeparator()
+    }
+    actions["Keep global scale"].trigger()
+    assert not window._keep_global_scale
+    visible_values = np.asarray(window._ts_lines[0].get_ydata())
+    np.testing.assert_allclose(
+        window.ax_ts.get_ylim(),
+        [visible_values.min(), visible_values.max()],
+    )
     window.close()
 
 
@@ -1007,6 +1067,7 @@ def test_new_session_keeps_unsaved_dataset_when_user_cancels(monkeypatch):
 def test_load_session_appends_bids_recordings(monkeypatch):
     window = nirsview.NIRSviewIRWindow(DataSet([Recording("existing")]))
     loaded = DataSet([Recording("loaded")])
+    calls = []
 
     def select_folder(parent, title, directory, options):
         assert parent is window
@@ -1015,21 +1076,27 @@ def test_load_session_appends_bids_recordings(monkeypatch):
         assert options == nirsview.QFileDialog.ShowDirsOnly
         return "/tmp/bids"
 
-    def read_session(folder, include_derivatives=True):
-        assert folder == "/tmp/bids"
-        assert include_derivatives is True
+    def read_session(folder, include_derivatives=True, progress_callback=None):
+        calls.append((folder, include_derivatives))
+        progress_callback(0, 1, "/tmp/bids/sub-loaded_nirs.snirf")
+        progress_callback(1, 1, "")
         return loaded
 
     monkeypatch.setattr(nirsview.QFileDialog, "getExistingDirectory", staticmethod(select_folder))
     monkeypatch.setattr(nirsview, "read_bids_dataset", read_session)
 
     window._load_session()
+    _wait_for_bids_load(window)
 
+    assert calls == [("/tmp/bids", True)]
     assert [rec.meta_data["subject"] for rec in window.dataset.dataset] == [
         "existing",
         "loaded",
     ]
+    assert not window._bids_load_progress.isVisible()
     assert window.data_changed is True
+    monkeypatch.setattr(window, "_confirm_discard_unsaved_changes", lambda *_: True)
+    window.close()
 
 
 def test_load_session_prompts_for_derivative_loading(monkeypatch, tmp_path):
@@ -1057,16 +1124,21 @@ def test_load_session_prompts_for_derivative_loading(monkeypatch, tmp_path):
         assert default_button == QMessageBox.Yes
         return QMessageBox.No
 
-    def read_session(folder, include_derivatives=True):
+    def read_session(folder, include_derivatives=True, progress_callback=None):
         calls.append((folder, include_derivatives))
+        progress_callback(0, 1, "/tmp/bids/sub-loaded_nirs.snirf")
+        progress_callback(1, 1, "")
         return loaded
 
     monkeypatch.setattr(QMessageBox, "question", staticmethod(choose_raw_only))
     monkeypatch.setattr(nirsview, "read_bids_dataset", read_session)
 
     window._load_session()
+    _wait_for_bids_load(window)
 
     assert calls == [(str(tmp_path), False)]
+    monkeypatch.setattr(window, "_confirm_discard_unsaved_changes", lambda *_: True)
+    window.close()
 
 
 def test_save_session_writes_bids_dataset(monkeypatch):
@@ -1117,6 +1189,104 @@ def test_load_files_appends_snirf_recordings(monkeypatch):
         "two.snirf",
     ]
     assert window.data_changed is True
+
+
+def test_participant_id_is_a_subject_alias_and_subject_is_always_a_tree_level():
+    rec = Recording()
+    rec.meta_data = OrderedDict({"participant_id": "participant-01"})
+    window = nirsview.NIRSviewIRWindow(DataSet([rec]))
+
+    subject_item = window.file_tree.topLevelItem(0)
+    assert subject_item.text(0) == "participant-01"
+    assert subject_item.childCount() == 1
+
+
+def test_existing_subject_alias_takes_precedence_over_participant_id():
+    rec = Recording()
+    rec.meta_data = OrderedDict({
+        "subject": "preferred-name",
+        "participant_id": "bids-id",
+    })
+
+    assert nirsview._subject_label(rec) == "preferred-name"
+
+
+def test_file_tree_uses_custom_group_subject_and_session_columns():
+    rec = Recording()
+    rec.meta_data.update({
+        "cohort": "clinic",
+        "participant_code": "P01",
+        "visit_label": "baseline",
+    })
+    window = nirsview.NIRSviewIRWindow(DataSet([rec]))
+    window._hierarchy_roles = {
+        "group": "cohort",
+        "subject": "participant_code",
+        "session": "visit_label",
+    }
+    window._populate_file_tree()
+
+    group = window.file_tree.topLevelItem(0)
+    subject = group.child(0)
+    session = subject.child(0)
+    assert group.text(0) == "clinic"
+    assert subject.text(0) == "P01"
+    assert session.text(0) == "baseline"
+    assert session.childCount() == 1
+
+
+@pytest.mark.parametrize("placeholder", ["n/a", "N/A"])
+def test_file_tree_ignores_placeholder_group_demographics(placeholder):
+    rec = Recording()
+    rec.meta_data["group"] = placeholder
+    window = nirsview.NIRSviewIRWindow(DataSet([rec]))
+
+    top_level = window.file_tree.topLevelItem(0)
+    assert top_level.text(0) == "subj_1"
+    assert top_level.childCount() == 1
+
+
+def test_file_tree_context_menu_expands_and_collapses(monkeypatch):
+    window = nirsview.NIRSviewIRWindow(DataSet([Recording()]))
+    top_level = window.file_tree.topLevelItem(0)
+    window.file_tree.expandAll()
+    assert top_level.isExpanded()
+
+    def choose_action(menu, _position, action_text):
+        return next(action for action in menu.actions() if action.text() == action_text)
+
+    monkeypatch.setattr(
+        nirsview.QMenu,
+        "exec",
+        lambda menu, position: choose_action(menu, position, "Collapse All"),
+    )
+    window._show_file_list_menu(QPoint(0, 0))
+    assert not top_level.isExpanded()
+
+    monkeypatch.setattr(
+        nirsview.QMenu,
+        "exec",
+        lambda menu, position: choose_action(menu, position, "Expand All"),
+    )
+    window._show_file_list_menu(QPoint(0, 0))
+    assert top_level.isExpanded()
+
+
+def test_load_file_uses_filename_when_no_subject_alias_exists(monkeypatch):
+    rec = Recording()
+    rec.meta_data.clear()
+    window = nirsview.NIRSviewIRWindow(DataSet())
+    monkeypatch.setattr(
+        nirsview.QFileDialog,
+        "getOpenFileNames",
+        staticmethod(lambda *args: (["/data/scan_without_id.snirf"], "")),
+    )
+    monkeypatch.setattr(nirsview, "read_snirf", lambda _path: [rec])
+
+    window._load_files()
+
+    assert rec.meta_data["participant_id"] == "scan_without_id"
+    assert window.file_tree.topLevelItem(0).text(0) == "scan_without_id"
 
 
 def test_remove_recording_marks_dataset_changed(monkeypatch):

@@ -22,6 +22,220 @@ from pyBrainAnalyzIR.utils.rules_helpers import RuleSet  # noqa: E402
 pytestmark = [pytest.mark.requires_qt, pytest.mark.usefixtures("qt_app")]
 
 
+def test_alignment_marks_context_menu_names_and_recording_anchors(monkeypatch, qt_app):
+    from pyBrainAnalyzIR.vis.stimulus_alignment_viewer import StimulusAlignmentWindow
+    from PySide6.QtWidgets import QInputDialog
+
+    marks = {}
+    viewer = StimulusAlignmentWindow([
+        ("one", [{"onset": 10, "trial_type": "tap"}, {"onset": 30, "trial_type": "tap"}]),
+        ("two", [{"onset": 20, "trial_type": "tap"}, {"onset": 60, "trial_type": "tap"}]),
+    ], alignment_marks=marks)
+    monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: ("anchor", True))
+    menu = viewer._alignment_marks_menu(5)
+    menu.actions()[0].trigger()
+    assert marks["anchor"] == {"one": 15, "two": 25}
+    viewer.method_combo.setCurrentIndex(viewer.method_combo.findData("last"))
+    assert marks["anchor"] == {"one": 15, "two": 25}
+    line = next(line for line in viewer.figure.axes[0].lines
+                if line.get_label() == "Alignment: anchor")
+    assert list(line.get_xdata()) == [-15, -35]
+    with pytest.raises(ValueError, match="unique"):
+        viewer.add_alignment_mark("anchor", 7)
+    viewer.rename_alignment_mark("anchor", "start")
+    assert "start" in marks and "anchor" not in marks
+    viewer.remove_alignment_mark("start")
+    assert marks == {}
+    qt_app.processEvents()
+    viewer.close()
+
+
+def test_mark_event_rule_builder_and_export_sidecar(tmp_path, monkeypatch, qt_app):
+    from pyBrainAnalyzIR.utils import stimulus_rules as sr
+
+    window, root, messages = _export_window(tmp_path, monkeypatch)
+    window.stimulus_task_combo.setCurrentText("tapping")
+    page = window.stimulus_rules_panel.pages["tapping"]
+    key = window._source_rows[0]["_path"]
+    page.alignment_marks["start"] = {key: 0}
+    group = page.add_group()
+    group.start_point.kind.setCurrentIndex(group.start_point.kind.findData("alignment"))
+    group.start_point.mark.setCurrentText("start")
+    group.output_name.setText("activity")
+    group.output_duration.setText("120")
+    group.add_event.click()
+    assert isinstance(group.rules[0], sr.OffsetEventRule)
+    window.run_stimulus_groups("tapping")
+    assert "1 passed" in page.messages.text()
+    page.alignment_marks["renamed"] = page.alignment_marks.pop("start")
+    page.rename_mark("start", "renamed")
+    assert group.rules[0].point.mark == "renamed"
+    page.rename_mark("renamed", "final")
+    window.open_stimulus_alignment()
+    viewer = window.stimulus_alignment_window
+    assert viewer.alignment_marks is not page.alignment_marks
+    assert viewer.alignment_marks["final"] == page.alignment_marks["final"]
+    with pytest.raises(ValueError, match="original alignment group"):
+        viewer.rename_alignment_mark("final", "not changed")
+    assert group.rules[0].point.mark == "final"
+    qt_app.processEvents()
+    viewer.close()
+    window.open_stimulus_alignment()
+    assert "final" in window.stimulus_alignment_window.alignment_marks
+    qt_app.processEvents()
+    window.stimulus_alignment_window.close()
+    raw_bytes = Path(key).read_bytes()
+    assert window.export_to_bids(), messages
+    events_path = next(root.rglob("*_events.tsv"))
+    events = pd.read_csv(events_path, sep="\t")
+    added = events[events["trial_type"] == "activity"]
+    assert len(added) == 1 and added.iloc[0]["duration"] == 120
+    assert "final" not in set(events["trial_type"])
+    assert next(root.rglob("*_nirs.snirf")).read_bytes() == raw_bytes
+    assert not window.export_to_bids()
+    assert messages[-1] == "The BIDS folder is already up to date."
+    assert len(pd.read_csv(events_path, sep="\t").query("trial_type == 'activity'")) == 1
+    assert len(window._source_rows[0].get("_events", [])) == 0
+    window.close()
+
+
+def test_alignment_group_gui_freezes_template_and_roundtrips_bids(tmp_path, monkeypatch, qt_app):
+    import json
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QMessageBox, QInputDialog
+    from pyBrainAnalyzIR.utils import stimulus_rules as sr
+    from pyBrainAnalyzIR.utils import stimulus_rules_io as sio
+
+    window, root, messages = _export_window(tmp_path, monkeypatch)
+    window._source_rows[0]["_events"] = [
+        {"trial_type": name, "onset": onset, "duration": 0}
+        for name, onset in [("A", 10), ("B", 25), ("A", 50), ("B", 80)]
+    ]
+    page = window.stimulus_rules_panel.pages["tapping"]
+    viewer = window.open_stimulus_alignment("tapping")
+    assert page.groups.count() == 1
+    editor = page.groups.widget(0)
+    assert editor.group_kind == "alignment"
+    assert page.groups.tabText(0).startswith("Alignment group")
+    assert editor.section_tabs.currentIndex() == 1
+    viewer.method_combo.setCurrentIndex(viewer.method_combo.findData("xcorr"))
+    viewer.add_alignment_mark("begin", 5)
+    viewer.method_combo.setCurrentIndex(viewer.method_combo.findData("last"))
+    assert viewer.alignment_marks["begin"][window._source_rows[0]["_path"]] == 85
+    viewer.method_combo.setCurrentIndex(viewer.method_combo.findData("xcorr"))
+    viewer.add_alignment_mark("temporary", 20)
+    viewer.remove_alignment_mark("temporary")
+    viewer.add_alignment_mark("discard", 15)
+    viewer.rename_alignment_mark("discard", "end")
+    expected_offset = viewer.aligned[0].offset
+    viewer.accept()
+    QTest.qWait(250)
+    assert len(editor.rules) == 3
+    assert isinstance(editor.rules[0], sr.AlignmentRule)
+    assert [rule.name for rule in editor.rules[1:]] == ["begin", "end"]
+    assert editor.rules[0].template and editor.rules[0].references
+    assert "frozen template" in editor.rules_list.item(0).text()
+    source = window._source_rows[0]["_path"]
+    assert page.alignment_marks["begin"][source] == expected_offset + 5
+    saved_rule = editor.rules[0]
+    monkeypatch.setattr(QInputDialog, "getText", lambda *args, **kwargs: ("start", True))
+    editor.rules_list.setCurrentRow(1)
+    editor._rename_alignment_mark()
+    assert editor.rules[1].name == "start"
+    assert "begin" not in page.alignment_marks
+    path = tmp_path / "alignment.json"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **k: (str(path), ""))
+    editor.export_rules_json()
+    assert sio.load_rules(path) == editor.rules
+    imported = page.add_group()
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **k: (str(path), ""))
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.Yes)
+    imported.import_rules_json()
+    assert imported.group_kind == "alignment" and imported.rules == editor.rules
+    page.remove_group(1)
+    following = page.add_group()
+    following.add_rule(sr.OffsetEventRule(
+        "block", sr.TimePoint("alignment", mark="start"), (0,), (10.0,),
+    ))
+    original = Path(source).read_bytes()
+    assert window.export_to_bids(), messages
+    manifest = json.loads((root / sio.MANIFEST).read_text())
+    assert manifest["groups"][0]["kind"] == "alignment"
+    assert not manifest["alignment_marks"].get("tapping")
+    window.close()
+
+    reopened = DatasetBidsManager(root)
+    page = reopened.stimulus_rules_panel.pages["tapping"]
+    assert page.values()[0].kind == "alignment"
+    assert page.values()[0].rules[0] == saved_rule
+    datafile = next(root.rglob("*_nirs.snirf"))
+    assert datafile.read_bytes() == original
+    result = reopened._evaluate_stimulus_groups("tapping", reopened.task_recordings("tapping"))[0]
+    assert result.offset == expected_offset
+    assert result.events[-1]["onset"] == expected_offset + 5
+    monkeypatch.setattr(reopened, "_confirm_bids_changes", lambda title, message: pytest.fail(message))
+    assert not reopened.export_to_bids()
+    added = tmp_path / "new.snirf"
+    reopened.add_imported_rows([{
+        "File": added.name, "_path": str(added),
+        "_demographics": {"subject": "new", "task": "tapping"},
+        "_events": [{"trial_type": name, "onset": onset + 40, "duration": 0}
+                    for name, onset in [("A", 10), ("B", 25), ("A", 50), ("B", 80)]],
+    }])
+    results = reopened._evaluate_stimulus_groups("tapping", reopened.task_recordings("tapping"))
+    assert results[0].offset == expected_offset
+    assert results[1].offset == pytest.approx(expected_offset + 40, abs=0.1)
+    assert results[1].events[-1]["onset"] == pytest.approx(expected_offset + 45, abs=0.1)
+    assert page.values()[0].rules[0] == saved_rule
+    page.groups.tabBar().moveTab(0, 1)
+    reordered = reopened._evaluate_stimulus_groups("tapping", reopened.task_recordings("tapping"))
+    assert all(not any(event["trial_type"] == "block" for event in result.events)
+               for result in reordered)
+    assert all(result.group_statuses[following.group_id] == "failed" for result in reordered)
+    page.groups.tabBar().moveTab(1, 0)
+    restored_editor = page.groups.widget(0)
+    restored_editor.rules_list.setCurrentRow(1)
+    restored_editor.remove_rule()
+    assert "start" not in page.alignment_marks
+    removed = reopened._evaluate_stimulus_groups("tapping", reopened.task_recordings("tapping"))
+    assert all("start" not in result.alignment_marks for result in removed)
+    assert not restored_editor.add_alignment_button.isEnabled()
+    restored_editor.rules_list.setCurrentRow(0)
+    restored_editor.remove_rule()
+    assert restored_editor.add_alignment_button.isEnabled()
+    before_rebuild = reopened._evaluate_stimulus_groups(
+        "tapping", reopened.task_recordings("tapping"),
+    )[0]
+    assert before_rebuild.status == "failed"
+    original_events = reopened.task_recordings("tapping")[0][1]
+    if isinstance(original_events, pd.DataFrame):
+        original_events = original_events.to_dict(orient="records")
+    assert before_rebuild.events == original_events
+    page.groups.setCurrentWidget(restored_editor)
+    restored_editor.add_alignment_button.click()
+    replacement_viewer = reopened.stimulus_alignment_window
+    replacement_viewer.method_combo.setCurrentIndex(replacement_viewer.method_combo.findData("xcorr"))
+    replacement_viewer.accept()
+    assert len(restored_editor.rules[0].references) == 2
+    assert isinstance(restored_editor.rules[1], sr.AlignmentMarkRule)
+    assert not restored_editor.add_alignment_button.isEnabled()
+    pending = reopened.open_stimulus_alignment("tapping")
+    assert page.groups.count() == 3
+    pending.reject()
+    assert page.groups.count() == 2
+    reopened.close()
+    loaded = DatasetBidsManager(root, background_load=True)
+    loaded.start_background_load()
+    _wait_for_background_load(loaded)
+    assert not loaded._load_incomplete
+    assert loaded.stimulus_rules_panel.pages["tapping"].values()[0].rules[0] == saved_rule
+    result = loaded._evaluate_stimulus_groups("tapping", loaded.task_recordings("tapping"))[0]
+    assert result.offset == expected_offset
+    assert result.alignment_marks["start"] == expected_offset + 5
+    assert not loaded.export_to_bids()
+    loaded.close()
+
+
 def test_inventory_reads_only_snirf_metadata_and_array_shapes(tmp_path):
     source = tmp_path / "sub-01_task-test.snirf"
     _write_snirf(source)
@@ -755,6 +969,7 @@ def test_demographics_context_menu_offers_excel_actions_and_blank_area(tmp_path)
         "Add Additional BIDS Variables",
         "Mark selected files for deletion from BIDS",
         "Cancel deletion of selected files",
+        "Edit exclusion reason…",
     ]
     assert window.bids_menu.title() == "Add BIDS Information"
     assert [action.text() for action in window.bids_menu.actions()] == actions[2:4]
@@ -1011,6 +1226,77 @@ def test_excluded_recordings_are_exported_and_flags_survive_reopening(
     reopened.close()
 
 
+def test_participant_exclusions_json_updates_demographics_and_reason_menu(
+    tmp_path, monkeypatch,
+):
+    import json
+    from PySide6.QtWidgets import QInputDialog
+    from pyBrainAnalyzIR.io import bids_metadata
+
+    window, root, messages = _export_window(tmp_path, monkeypatch, runs=("01", "02"))
+    window.change_demographic_value("exclude", ["rec_run01.snirf"], "true")
+    assert window.export_to_bids(), messages
+    exclusions_path = root / "participants_exclusions.json"
+    exclusions = json.loads(exclusions_path.read_text())
+    assert exclusions == [{
+        "subject": "01", "session": "baseline", "task": "tapping",
+        "run": "01", "reason": "",
+    }]
+    window.close()
+
+    exclusions.append({
+        "session": "baseline", "reason": "session-level review",
+    })
+    exclusions_path.write_text(json.dumps(exclusions, indent=2) + "\n")
+    reopened = DatasetBidsManager(root)
+    flags = {demo["run"]: demo["exclude"] for demo in reopened.demographics}
+    assert flags == {"01": True, "02": True}
+    run_column = reopened._column_index("run")
+    row_index = next(index for index in range(reopened.table.rowCount())
+                     if reopened.table.item(index, run_column).text() == "02")
+    reopened.table.selectRow(row_index)
+    menu = reopened._demographics_context_menu()
+    reason_action = next(
+        action for action in menu.actions() if action.text() == "Edit exclusion reason…"
+    )
+    assert reason_action.isEnabled()
+    prompts = []
+    monkeypatch.setattr(
+        QInputDialog, "getMultiLineText",
+        lambda *args: (prompts.append(args) or ("poor signal quality", True)),
+    )
+    reason_action.trigger()
+    assert prompts and "run-02_nirs.snirf" in prompts[0][2]
+    exact = next(
+        item for item in reopened.participant_exclusions
+        if item.get("run") == "02"
+    )
+    assert exact["reason"] == "poor signal quality"
+    monkeypatch.setattr(reopened, "_confirm_bids_changes", lambda *args: True)
+    assert reopened.export_to_bids(), messages
+    saved = json.loads(exclusions_path.read_text())
+    assert {"subject": "01", "session": "baseline", "task": "tapping",
+            "run": "02", "reason": "poor signal quality"} in saved
+    assert {"session": "baseline", "reason": "session-level review"} in saved
+    reopened.close()
+
+    loaded = DatasetBidsManager(root)
+    assert all(bids_metadata.is_excluded(demo["exclude"]) for demo in loaded.demographics)
+    assert any(item.get("reason") == "poor signal quality"
+               for item in loaded.participant_exclusions)
+    assert not loaded.export_to_bids()
+    loaded.close()
+    background = DatasetBidsManager(root, background_load=True)
+    background.start_background_load()
+    _wait_for_background_load(background)
+    assert {demo["run"]: demo["exclude"] for demo in background.demographics} == {
+        "01": True, "02": True,
+    }
+    assert any(item.get("reason") == "poor signal quality"
+               for item in background.participant_exclusions)
+    background.close()
+
+
 def test_add_bids_variables_and_units_from_snirf_headers(tmp_path, monkeypatch):
     from pyBrainAnalyzIR.vis import dataset_bids_manager as module
 
@@ -1155,6 +1441,73 @@ def test_deletions_are_pending_confirmed_and_keep_other_files(tmp_path, monkeypa
         scans = pd.read_csv(next(root.rglob("*_scans.tsv")), sep="\t")
         assert scans["filename"].tolist() == [originals[1].name]
         assert list(root.rglob("*_optodes.tsv"))
+    window.close()
+
+
+def test_filename_context_menu_selects_row_for_bids_deletion(tmp_path, monkeypatch):
+    from PySide6.QtCore import QPoint
+
+    window, root, messages = _export_window(tmp_path, monkeypatch)
+    assert window.export_to_bids(), messages
+    window.close()
+    window = DatasetBidsManager(root)
+    window.table.clearSelection()
+    index = window.table.model().index(0, 0)
+    position = window.table.visualRect(index).center()
+    clicked = window.table.indexAt(QPoint(position))
+    assert clicked.column() == 0
+    assert window._select_demographics_context_row(clicked) is None
+
+    assert window.table.selectionModel().isRowSelected(0, window.table.rootIndex())
+    menu = window._demographics_context_menu()
+    deletion = next(
+        action for action in menu.actions()
+        if action.text() == "Mark selected files for deletion from BIDS"
+    )
+    assert deletion.isEnabled()
+    deletion.trigger()
+    assert Path(window._source_rows[0]["_path"]).resolve() in window._pending_deletions
+    assert "[DELETE]" in window.table.item(0, 0).text()
+    window.close()
+
+
+def test_manager_optode_sidecar_loads_without_replacing_snirf_landmarks(
+    tmp_path, monkeypatch,
+):
+    import numpy as np
+    from pyBrainAnalyzIR.io.bids import read_bids_dataset
+    from PySide6.QtWidgets import QMessageBox
+
+    monkeypatch.setattr(QMessageBox, "information", lambda *args: None)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: None)
+
+    source_folder = tmp_path / "source"
+    source_folder.mkdir()
+    source = source_folder / "recording.snirf"
+    _write_bids_ready_snirf(source)
+    with h5py.File(source, "a") as snirf:
+        probe = snirf["nirs/probe"]
+        snirf["nirs/metaDataTags"].create_dataset("LengthUnit", data="mm")
+        probe.create_dataset(
+            "landmarkLabels", data=np.array(["Nz"], dtype=h5py.string_dtype())
+        )
+        probe.create_dataset("landmarkPos3D", data=[[0.0, 0.0, 90.0, 1.0]])
+
+    root = tmp_path / "bids"
+    root.mkdir()
+    window = DatasetBidsManager(root)
+    window.add_imported_rows([_scan_file(source)])
+    assert window.export_to_bids()
+
+    optodes_path = next(root.rglob("*_optodes.tsv"))
+    optodes = pd.read_csv(optodes_path, sep="\t")
+    assert optodes["type"].tolist() == ["source", "detector"]
+    loaded = read_bids_dataset(root, include_derivatives=False).dataset[0]
+    assert "Nz" in loaded.geo3d.label.values
+    np.testing.assert_allclose(
+        loaded.geo3d.sel(label="Nz").pint.magnitude,
+        [0.0, 0.0, 90.0],
+    )
     window.close()
 
 
@@ -1416,7 +1769,7 @@ def test_stimulus_template_alignment_editor_and_controls(monkeypatch):
 
 
 def test_stimulus_rule_groups_are_task_specific_and_reorderable(tmp_path):
-    from pyBrainAnalyzIR.utils.stimulus_rules import AlignmentRule
+    from pyBrainAnalyzIR.utils.stimulus_rules import OffsetEventRule, TimePoint
 
     window = DatasetBidsManager(tmp_path / "bids")
     window.add_imported_rows([
@@ -1432,18 +1785,20 @@ def test_stimulus_rule_groups_are_task_specific_and_reorderable(tmp_path):
     first = page.add_group()
     entry = first.entry.add_condition()
     entry.names.setText("1")
-    first.add_rule(AlignmentRule("first", ("1",), 1))
+    first.add_rule(OffsetEventRule("first", TimePoint(event_type="1"), (0,), (10,)))
     second = page.add_group()
-    second.add_rule(AlignmentRule("last", ("1",), 1))
+    second.add_rule(OffsetEventRule("second", TimePoint(event_type="1"), (5,), (20,)))
     page.groups.tabBar().moveTab(1, 0)
-    assert page.values()[0].rules[0].method == "last"
+    assert page.values()[0].rules[0].name == "second"
 
     window.run_stimulus_groups("tap")
-    assert "1 verified" in page.messages.text()
+    assert "1 passed" in page.messages.text()
     assert window._export_recordings()[0].events[0]["onset"] == 10
     viewer = window.open_stimulus_alignment()
+    assert viewer.method_combo.currentData() == "first"
+    viewer.method_combo.setCurrentIndex(viewer.method_combo.findData("pipeline"))
     assert viewer.method_combo.currentData() == "pipeline"
-    assert viewer.aligned[0].times.tolist() == [0]
+    assert viewer.aligned[0].times.tolist() == [10, 10, 15]
     viewer.close()
 
     window.stimulus_task_combo.setCurrentText("rest")
@@ -1452,13 +1807,12 @@ def test_stimulus_rule_groups_are_task_specific_and_reorderable(tmp_path):
     assert page.groups.count() == 2
     page.remove_group(0)
     assert page.groups.count() == 1
-    assert page.values()[0].rules[0].method == "first"
+    assert page.values()[0].rules[0].name == "first"
     window.close()
 
 
-def test_stimulus_rule_alignment_button_captures_configuration(tmp_path):
-    from PySide6.QtWidgets import QPushButton
-
+def test_stimulus_bookend_rule_controls_capture_configuration(tmp_path):
+    from pyBrainAnalyzIR.utils.stimulus_rules import BookendEventRule
     window = DatasetBidsManager(tmp_path / "bids")
     window.add_imported_rows([{
         "File": "one.snirf", "_path": str(tmp_path / "one.snirf"),
@@ -1467,19 +1821,471 @@ def test_stimulus_rule_alignment_button_captures_configuration(tmp_path):
     }])
     window.stimulus_task_combo.setCurrentText("tap")
     group = window.stimulus_rules_panel.pages["tap"].add_group()
-    group.add_alignment.click()
-    viewer = window.stimulus_alignment_window
-    viewer.method_combo.setCurrentIndex(viewer.method_combo.findData("last"))
-    viewer.bandwidth_spin.setValue(2)
-    add_button = next(
-        button for button in viewer.findChildren(QPushButton)
-        if button.text() == "Add alignment rule"
-    )
-    add_button.click()
-    assert group.rules[0].method == "last"
-    assert group.rules[0].event_types == ("1",)
-    assert group.rules[0].bandwidth == 2
+    assert [group.rule_type.itemData(i) for i in range(group.rule_type.count())] == [
+        "offset", "bookends", "rename", "remove", "short_gaps",
+    ]
+    group.rule_type.setCurrentIndex(group.rule_type.findData("bookends"))
+    group.output_name.setText("block")
+    group.start_point.event_type.setCurrentText("1")
+    group.start_point.edge.setCurrentIndex(group.start_point.edge.findData("end"))
+    group.end_point.event_type.setCurrentText("2")
+    group.repeats.setValue(5)
+    group.minimum_duration.setText("5")
+    group.maximum_duration.setText("15")
+    group.add_event.click()
+    rule = group.rules[0]
+    assert isinstance(rule, BookendEventRule)
+    assert (rule.start.event_type, rule.end.event_type) == ("1", "2")
+    assert rule.start.edge == "end" and rule.end.edge == "onset"
+    assert (rule.repeats, rule.minimum, rule.maximum) == (5, 5, 15)
     assert group.rules_list.count() == 1
+    window.close()
+
+
+def test_stimulus_edit_rule_controls_and_generated_name_choices(tmp_path):
+    from pyBrainAnalyzIR.utils import stimulus_rules as sr
+
+    window = DatasetBidsManager(tmp_path / "bids")
+    window.add_imported_rows([{
+        "File": "one.snirf", "_path": str(tmp_path / "one.snirf"),
+        "_demographics": {"subject": "1", "task": "tap"},
+        "_events": [{"trial_type": "old", "onset": 0, "duration": 2}],
+    }])
+    page = window.stimulus_rules_panel.pages["tap"]
+    page.set_event_types(["old", "remove"])
+    group = page.add_group()
+    group.rule_type.setCurrentIndex(group.rule_type.findData("rename"))
+    group.edit_event_name.setCurrentText("old")
+    group.output_name.setText("merged")
+    group.add_event.click()
+    assert group.rules[-1] == sr.RenameEventRule("old", "merged")
+    assert group.edit_event_name.findText("merged") >= 0
+    group.rule_type.setCurrentIndex(group.rule_type.findData("remove"))
+    group.edit_event_name.setCurrentText("remove")
+    group.add_event.click()
+    assert group.rules[-1] == sr.RemoveEventsRule("remove")
+    group.rule_type.setCurrentIndex(group.rule_type.findData("short_gaps"))
+    group.edit_event_name.setCurrentText("merged")
+    group.short_minimum.setText("5")
+    group.add_event.click()
+    assert group.rules[-1] == sr.RemoveShortGapsRule("merged", 5, None)
+    window.close()
+
+
+def test_stimulus_edits_export_to_sidecars_and_scan_marks_restore(tmp_path, monkeypatch):
+    from pyBrainAnalyzIR.utils import stimulus_rules as sr
+
+    window, root, messages = _export_window(tmp_path, monkeypatch)
+    row = window._source_rows[0]
+    original = Path(row["_path"]).read_bytes()
+    bounds = row["_scan_bounds"]
+    row["_events"] = [
+        {"trial_type": name, "onset": onset, "duration": duration}
+        for name, onset, duration in [
+            ("old", 0, 2), ("old", 3, 2), ("new", 10, 2), ("remove", 20, 1),
+        ]
+    ]
+    page = window.stimulus_rules_panel.pages["tapping"]
+    group = page.add_group()
+    for rule in [
+        sr.RenameEventRule("old", "new"), sr.RemoveEventsRule("remove"),
+        sr.RemoveShortGapsRule("new", 5, 1),
+    ]:
+        group.add_rule(rule)
+    assert window.export_to_bids(), messages
+    datafile = next(root.rglob("*_nirs.snirf"))
+    assert datafile.read_bytes() == original
+    events = pd.read_csv(next(root.rglob("*_events.tsv")), sep="\t")
+    assert list(events[["trial_type", "onset", "duration"]].itertuples(index=False, name=None)) == [
+        ("new", 0, 5), ("new", 10, 2),
+    ]
+    window.close()
+    reopened = DatasetBidsManager(root)
+    marks = reopened.stimulus_rules_panel.pages["tapping"].alignment_marks
+    assert marks["Start of Scan"][str(datafile)] == bounds[0]
+    assert marks["End of Scan"][str(datafile)] == bounds[1]
+    reopened.close()
+
+
+def test_stimulus_group_manifest_replay_rename_cleanup_and_background_restore(tmp_path, monkeypatch):
+    import json
+    from pyBrainAnalyzIR.utils import stimulus_rules as sr
+    from pyBrainAnalyzIR.utils import stimulus_rules_io as sio
+    from PySide6.QtWidgets import QInputDialog
+
+    window, root, messages = _export_window(tmp_path, monkeypatch)
+    page = window.stimulus_rules_panel.pages["tapping"]
+    source = window._source_rows[0]["_path"]
+    page.alignment_marks["center"] = {source: 1.5}
+    first = page.add_group()
+    page.rename_group(0, "Preparation")
+    first.add_rule(sr.OffsetEventRule("A", sr.TimePoint("alignment", mark="center"), (0,), (10,)))
+    first.verify.add_condition().names.setText("A")
+    second = page.add_group()
+    page.rename_group(1, "Follow up")
+    prior = second.entry.add_condition()
+    prior.kind.setCurrentIndex(prior.kind.findData("group_status"))
+    second.add_rule(sr.OffsetEventRule("B", sr.TimePoint(event_type="A", edge="end"), (0,), (60,)))
+    second.verify.add_condition().names.setText("B")
+    second.verify.outcome.setCurrentIndex(second.verify.outcome.findData("validated"))
+    assert window.export_to_bids(), messages
+    manifest_path = root / sio.MANIFEST
+    manifest = json.loads(manifest_path.read_text())
+    assert [group["name"] for group in manifest["groups"]] == ["Preparation", "Follow up"]
+    assert manifest["groups"][1]["entry"][0]["group_id"] == first.group_id
+    assert manifest["groups"][0]["validation"][0]["names"] == ["A"]
+    assert manifest["groups"][1]["verify_outcome"] == "validated"
+    group_path = manifest_path.parent / manifest["groups"][0]["rules_file"]
+    assert group_path.name == "Preparation.json" and group_path.parent.name == "tapping"
+    original_events = pd.read_csv(next(root.rglob("*_events.tsv")), sep="\t")
+    assert original_events["trial_type"].tolist().count("A") == 1
+    window.close()
+
+    reopened = DatasetBidsManager(root)
+    page = reopened.stimulus_rules_panel.pages["tapping"]
+    assert [page.groups.tabText(i) for i in range(2)] == ["Preparation", "Follow up"]
+    assert page.values()[1].verify_outcome == "validated"
+    datafile = next(root.rglob("*_nirs.snirf"))
+    assert page.alignment_marks["center"] == {str(datafile): 1.5}
+    result = reopened._evaluate_stimulus_groups("tapping", reopened.task_recordings("tapping"))[0]
+    assert [event["trial_type"] for event in result.events].count("A") == 1
+    assert [event["trial_type"] for event in result.events].count("B") == 1
+    assert not reopened.export_to_bids()
+    monkeypatch.setattr(QInputDialog, "getText", lambda *args, **kwargs: ("Renamed preparation", True))
+    page._prompt_group_name(0)
+    confirmations = []
+    monkeypatch.setattr(reopened, "_confirm_bids_changes",
+                        lambda title, message: confirmations.append(message) or False)
+    assert not reopened.export_to_bids()
+    assert group_path.is_file()
+    assert not group_path.with_name("Renamed preparation.json").exists()
+    monkeypatch.setattr(reopened, "_confirm_bids_changes", lambda *args: True)
+    assert reopened.export_to_bids()
+    assert not group_path.exists()
+    assert group_path.with_name("Renamed preparation.json").is_file()
+    assert "Preparation.json" in confirmations[0]
+    page.rename_group(0, "renamed preparation")
+    assert reopened.export_to_bids()
+    assert "renamed preparation.json" in {path.name for path in group_path.parent.iterdir()}
+    pd.testing.assert_frame_equal(
+        pd.read_csv(next(root.rglob("*_events.tsv")), sep="\t"), original_events,
+    )
+    reopened.close()
+
+    loaded = DatasetBidsManager(root, background_load=True)
+    loaded.start_background_load()
+    _wait_for_background_load(loaded)
+    assert not loaded._load_incomplete
+    page = loaded.stimulus_rules_panel.pages["tapping"]
+    assert page.groups.tabText(0) == "renamed preparation"
+    assert page.values()[1].verify_outcome == "validated"
+    assert page.values()[1].entry[0].group_id == page.values()[0].identifier
+    assert not loaded.export_to_bids()
+    loaded.close()
+
+
+def test_stimulus_rule_context_import_export_moves_and_live_updates(tmp_path, monkeypatch):
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QMessageBox
+    from pyBrainAnalyzIR.utils import stimulus_rules as sr
+    from pyBrainAnalyzIR.utils import stimulus_rules_io as sio
+
+    window = DatasetBidsManager(tmp_path / "bids")
+    window.add_imported_rows([{
+        "File": "one.snirf", "_path": str(tmp_path / "one.snirf"),
+        "_demographics": {"subject": "1", "task": "tap"},
+        "_events": [{"trial_type": "raw", "onset": 1, "duration": 0}],
+    }])
+    page = window.stimulus_rules_panel.pages["tap"]
+    group = page.add_group()
+    group.add_rule(sr.OffsetEventRule("A", sr.TimePoint(event_type="raw"), (0,), (10,)))
+    group.add_rule(sr.OffsetEventRule("B", sr.TimePoint(event_type="A", edge="end"), (0,), (60,)))
+    group.entry.add_condition().names.setText("raw")
+    validation = group.verify.add_condition()
+    validation.names.setText("B")
+    QTest.qWait(250)
+    assert "1 passed" in page.messages.text()
+    menu = group.rules_menu(1)
+    actions = [action for action in menu.actions() if not action.isSeparator()]
+    assert [action.text() for action in actions] == [
+        "Remove rule", "Move up", "Move down", "Export Rules JSON", "Import Rules JSON",
+    ]
+    assert not actions[2].isEnabled()
+    actions[1].trigger()
+    QTest.qWait(250)
+    assert "1 failed" in page.messages.text()
+    group.rules_menu(0).actions()[2].trigger()  # Move B back below A.
+    QTest.qWait(250)
+    assert "1 passed" in page.messages.text()
+    export = tmp_path / "export.json"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args, **kwargs: (str(export), ""))
+    group.export_rules_json()
+    assert sio.load_rules(export) == group.rules
+    replacement = tmp_path / "replacement.json"
+    sio.save_rules(replacement, [sr.RenameEventRule("raw", "other")])
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args, **kwargs: (str(replacement), ""))
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.No)
+    group.import_rules_json()
+    assert len(group.rules) == 2
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.Yes)
+    group.import_rules_json()
+    QTest.qWait(250)
+    assert group.rules == [sr.RenameEventRule("raw", "other")]
+    assert group.entry.values()[0].names == ("raw",) and group.verify.values()[0].names == ("B",)
+    assert "1 failed" in page.messages.text()
+    validation.names.setText("other")
+    QTest.qWait(250)
+    assert "1 passed" in page.messages.text()
+    assert not hasattr(window, "apply_stimulus_groups_button")
+    group.rules_menu(0).actions()[0].trigger()
+    QTest.qWait(250)
+    assert not group.rules and "1 failed" in page.messages.text()
+    page.remove_group(0)
+    QTest.qWait(250)
+    assert "Add a rule group" in page.messages.text()
+    window.close()
+
+
+def test_automatic_scan_marks_use_precise_metadata_bounds_and_compressed_time(tmp_path, qt_app):
+    from pyBrainAnalyzIR.utils import stimulus_rules as sr
+
+    paths = [tmp_path / "one.snirf", tmp_path / "two.snirf"]
+    for path, time in zip(paths, [[100, 101, 102, 103, 104], [200, 0.25]]):
+        with h5py.File(path, "w") as handle:
+            data = handle.create_group("nirs/data1")
+            data.create_dataset("time", data=time)
+            data.create_dataset("dataTimeSeries", shape=(5, 2))
+    window = DatasetBidsManager(tmp_path / "bids")
+    rows = [_recording_inventory(path) for path in paths]
+    for row in rows:
+        row["_demographics"].update({"subject": "1", "task": "tap"})
+        row["_events"] = []
+    window.add_imported_rows(rows)
+    page = window.stimulus_rules_panel.pages["tap"]
+    assert page.alignment_marks["Start of Scan"] == {str(paths[0]): 100, str(paths[1]): 200}
+    assert page.alignment_marks["End of Scan"] == {str(paths[0]): 104, str(paths[1]): 201}
+    group = page.add_group()
+    group.add_rule(sr.BookendEventRule(
+        "full_scan", sr.TimePoint("alignment", mark="Start of Scan"),
+        sr.TimePoint("alignment", mark="End of Scan"),
+    ))
+    results = window._evaluate_stimulus_groups("tap", window.task_recordings("tap"))
+    assert [(result.events[0]["onset"], result.events[0]["duration"]) for result in results] == [
+        (100, 4), (200, 1),
+    ]
+    viewer = window.open_stimulus_alignment()
+    with pytest.raises(ValueError, match="cannot be renamed"):
+        viewer.rename_alignment_mark("Start of Scan", "other")
+    with pytest.raises(ValueError, match="cannot be removed"):
+        viewer.remove_alignment_mark("End of Scan")
+    qt_app.processEvents()
+    viewer.close()
+    window.close()
+
+
+def test_stimulus_nested_group_tabs_prior_result_conditions_and_stable_references(tmp_path):
+    from PySide6.QtWidgets import QTabWidget
+    from pyBrainAnalyzIR.utils import stimulus_rules as sr
+
+    window = DatasetBidsManager(tmp_path / "bids")
+    window.add_imported_rows([{
+        "File": "one.snirf", "_path": str(tmp_path / "one.snirf"),
+        "_demographics": {"subject": "1", "task": "tap"},
+        "_events": [{"trial_type": "raw", "onset": 10, "duration": 0}],
+    }])
+    page = window.stimulus_rules_panel.pages["tap"]
+    first = page.add_group()
+    assert first.section_tabs.tabPosition() == QTabWidget.West
+    assert [first.section_tabs.tabText(i) for i in range(3)] == [
+        "Entry logic", "Rules pipeline", "Validation",
+    ]
+    assert first.layout().contentsMargins().left() >= 10
+    first.add_rule(sr.OffsetEventRule("A", sr.TimePoint(event_type="raw"), (0,), (20,)))
+    first.verify.add_condition().names.setText("A")
+    second = page.add_group()
+    condition = second.entry.add_condition()
+    condition.kind.setCurrentIndex(condition.kind.findData("group_status"))
+    assert condition.previous_group.currentData() == first.group_id
+    missing = second.entry.add_condition()
+    missing.names.setText("B")
+    missing.operator.setCurrentIndex(missing.operator.findData("none"))
+    second.output_name.setText("B")
+    second.start_point.event_type.setCurrentText("A")
+    second.start_point.edge.setCurrentIndex(second.start_point.edge.findData("end"))
+    second.output_duration.setText("60")
+    second.add_event.click()
+    result = window._evaluate_stimulus_groups("tap", window.task_recordings("tap"))[0]
+    assert [(event["trial_type"], event["onset"]) for event in result.events] == [
+        ("raw", 10), ("A", 10), ("B", 30),
+    ]
+    assert "Rule group 1: passed" in page.messages.toolTip()
+    assert condition.condition().group_id == first.group_id
+    # Moving a referenced group after this one must not silently retarget the condition.
+    page.groups.tabBar().moveTab(0, 1)
+    assert condition.previous_group.currentData() == first.group_id
+    with pytest.raises(ValueError, match="existing previous"):
+        window._evaluate_stimulus_groups("tap", window.task_recordings("tap"))
+    page.groups.tabBar().moveTab(1, 0)
+    assert condition.previous_group.currentData() == first.group_id
+    page.remove_group(0)
+    assert condition.previous_group.currentData() == first.group_id
+    with pytest.raises(ValueError, match="existing previous"):
+        window._evaluate_stimulus_groups("tap", window.task_recordings("tap"))
+    window.close()
+
+
+def test_stimulus_partial_verification_updates_bids_sidecars_and_preserves_raw(tmp_path, monkeypatch):
+    from pyBrainAnalyzIR.utils import stimulus_rules as sr
+
+    window, root, messages = _export_window(tmp_path, monkeypatch, runs=("01", "02"))
+    for index, row in enumerate(window._source_rows):
+        row["_events"] = [{"trial_type": "raw" if index == 0 else "other", "onset": 10, "duration": 0}]
+    assert window.export_to_bids(), messages
+    window.close()
+
+    window = DatasetBidsManager(root)
+    raw_files = {path: path.read_bytes() for path in root.rglob("*_nirs.snirf")}
+    page = window.stimulus_rules_panel.pages["tapping"]
+    first = page.add_group()
+    first.entry.add_condition().names.setText("raw")
+    first.add_rule(sr.OffsetEventRule("A", sr.TimePoint(event_type="raw"), (0,), (20,)))
+    first.verify.add_condition().names.setText("A")
+    second = page.add_group()
+    prior = second.entry.add_condition()
+    prior.kind.setCurrentIndex(prior.kind.findData("group_status"))
+    second.add_rule(sr.OffsetEventRule("B", sr.TimePoint(event_type="A", edge="end"), (0,), (60,)))
+    last = page.add_group()
+    last.add_rule(sr.OffsetEventRule("discard", sr.TimePoint(), (0,), (1,)))
+    last.verify.add_condition().names.setText("missing")
+    results = window._evaluate_stimulus_groups("tapping", window.task_recordings("tapping"))
+    assert sorted(result.status for result in results) == ["failed", "verified"]
+    assert all(result.group_statuses[last.group_id] == "failed" for result in results)
+    confirmations = []
+    monkeypatch.setattr(window, "_confirm_bids_changes",
+                        lambda title, message: confirmations.append(message) or True)
+    assert window.export_to_bids(), messages
+    assert confirmations and "events.tsv" in confirmations[0]
+    frames = [pd.read_csv(path, sep="\t") for path in sorted(root.rglob("*_events.tsv"))]
+    assert frames[0]["trial_type"].tolist() == ["raw", "A", "B"]
+    assert frames[1]["trial_type"].tolist() == ["other"]
+    assert frames[0].iloc[-1]["onset"] == 30
+    assert all(path.read_bytes() == contents for path, contents in raw_files.items())
+    assert not window.export_to_bids()
+    window.close()
+
+
+@pytest.mark.parametrize(("durations", "expected"), [
+    ("60", [60, 60, 60]), ("[30, 40, 30]", [30, 40, 30]), ("[30, 40]", None),
+])
+def test_stimulus_offset_editor_expands_lists_and_rejects_mismatched_durations(
+    tmp_path, monkeypatch, durations, expected,
+):
+    from PySide6.QtWidgets import QMessageBox
+
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[2]))
+    window = DatasetBidsManager(tmp_path / "bids")
+    window.add_imported_rows([{
+        "File": "one.snirf", "_path": str(tmp_path / "one.snirf"),
+        "_demographics": {"subject": "1", "task": "tap"},
+        "_events": [{"trial_type": "1", "onset": 130, "duration": 0}],
+    }])
+    group = window.stimulus_rules_panel.pages["tap"].add_group()
+    group.output_name.setText("activity")
+    group.output_onsets.setText("[-120, 0, 120]")
+    group.output_duration.setText(durations)
+    group.add_event.click()
+    if expected is None:
+        assert not group.rules and "one duration for each onset" in warnings[0]
+    else:
+        results = window._evaluate_stimulus_groups("tap", window.task_recordings("tap"))
+        assert [event["onset"] for event in results[0].events[1:]] == [10, 130, 250]
+        assert [event["duration"] for event in results[0].events[1:]] == expected
+        assert not warnings
+    window.close()
+
+
+def test_stimulus_matrix_blends_overlaps_and_includes_negative_and_zero_duration_events():
+    import numpy as np
+    from pyBrainAnalyzIR.vis.stimulus_event_matrix import event_matrix
+
+    image, first, width, colors = event_matrix([
+        ("one", [
+            {"trial_type": "tap", "onset": -1, "duration": 3},
+            {"trial_type": "rest", "onset": 1, "duration": 2},
+            {"trial_type": "tap", "onset": 1, "duration": 1},
+            {"trial_type": "mark", "onset": 4, "duration": 0},
+        ]),
+        ("two", []),
+    ], [5, 5])
+    assert first == -1 and width == 1 and image.shape == (2, 6, 3)
+    np.testing.assert_allclose(image[0, 0], colors["tap"])
+    np.testing.assert_allclose(image[0, 2], (np.array(colors["tap"]) + colors["rest"]) / 2)
+    np.testing.assert_allclose(image[0, 3], colors["rest"])
+    np.testing.assert_allclose(image[0, 4], [1, 1, 1])
+    np.testing.assert_allclose(image[0, 5], colors["mark"])
+    np.testing.assert_allclose(image[1], 1)
+
+
+def test_stimulus_matrix_tab_switch_task_filter_and_applied_rules(tmp_path, qt_app):
+    from pyBrainAnalyzIR.utils.stimulus_rules import OffsetEventRule, TimePoint
+
+    window = DatasetBidsManager(tmp_path / "bids")
+    window.add_imported_rows([
+        {"File": "one.snirf", "_path": str(tmp_path / "one.snirf"),
+         "_demographics": {"subject": "1", "task": "tap"}, "Duration (s)": 100,
+         "_events": [{"trial_type": "1", "onset": 10, "duration": 0}]},
+        {"File": "two.snirf", "_path": str(tmp_path / "two.snirf"),
+         "_demographics": {"subject": "2", "task": "rest"}, "Duration (s)": 100,
+         "_events": [{"trial_type": "2", "onset": 20, "duration": 0}]},
+    ])
+    assert window.stimulus_matrix is None  # Do not create canvases or read events at launch.
+    window.stimulus_task_combo.setCurrentText("tap")
+    window.tabs.setCurrentWidget(window.stimulus_tab)
+    assert window.upper_views.currentWidget() is window.stimulus_matrix_panel
+    assert window.upper_views.currentIndex() == 1
+    assert window.stimulus_matrix.image.shape == (1, 100, 3)
+    page = window.stimulus_rules_panel.pages["tap"]
+    group = page.add_group()
+    assert group.verify.outcome.currentData() == "pass"
+    group.verify.outcome.setCurrentIndex(group.verify.outcome.findData("validated"))
+    assert group.group().verify_outcome == "validated"
+    assert group.start_point.event_type.findText("1") >= 0
+    group.add_rule(OffsetEventRule("new", TimePoint(event_type="1"), (5,), (10,)))
+    window.run_stimulus_groups("tap")
+    assert "new" in window.stimulus_matrix.figure.axes[0].get_legend().get_texts()[-1].get_text()
+    assert window.stimulus_matrix.image[0, 16].tolist() != [1, 1, 1]
+    later_failure = page.add_group()
+    later_failure.verify.add_condition().names.setText("missing")
+    group.verify.outcome.setCurrentIndex(group.verify.outcome.findData("validated"))
+    # Scan Validated stops later groups for this recording.
+    rest_page = window.stimulus_rules_panel.pages["rest"]
+    rest_page.add_group().verify.add_condition().names.setText("missing")
+    window.stimulus_task_combo.setCurrentText("(all tasks)")
+    assert window.stimulus_matrix.image.shape[0] == 2
+    matrix = window.stimulus_matrix
+    menu = matrix.context_menu()
+    actions = menu.actions()
+    assert [action.text() for action in actions] == [
+        "Show all", "Show All Validated", "Show Unvalidated",
+    ]
+    actions[1].trigger()
+    assert matrix.image.shape[0] == 1
+    assert matrix.figure.axes[0].get_yticklabels()[0].get_text() == "one.snirf"
+    window.stimulus_task_combo.setCurrentText("rest")
+    assert matrix.image.shape[0] == 0
+    window.stimulus_task_combo.setCurrentText("(all tasks)")
+    actions[2].trigger()
+    assert matrix.image.shape[0] == 1
+    assert matrix.figure.axes[0].get_yticklabels()[0].get_text() == "two.snirf"
+    actions[0].trigger()
+    assert matrix.image.shape[0] == 2
+    for tab in (window.readme_editor, window.description_editor):
+        window.tabs.setCurrentWidget(tab)
+        assert window.upper_views.isHidden()
+    window.tabs.setCurrentWidget(window.demographics_tab)
+    assert not window.upper_views.isHidden() and window.upper_views.currentIndex() == 0
+    qt_app.processEvents()
     window.close()
 
 
@@ -1506,8 +2312,15 @@ def test_stimulus_group_gui_builds_entry_and_duration_verification(tmp_path):
     verify.operator.setCurrentIndex(verify.operator.findData("between"))
     verify.value.setText("5")
     verify.upper.setText("15")
+    assert [group.verify.outcome.itemText(i) for i in range(group.verify.outcome.count())] == [
+        "Pass", "Fail", "Scan Validated",
+    ]
     window.run_stimulus_groups("tap")
-    assert "1 verified" in page.messages.text()
+    assert "1 passed" in page.messages.text()
+    group.verify.outcome.setCurrentIndex(group.verify.outcome.findData("validated"))
+    window.run_stimulus_groups("tap")
+    assert "1 validated" in page.messages.text()
+    assert window._evaluate_stimulus_groups("tap", window.task_recordings("tap"))[0].validated
     verify.upper.setText("11")
     window.run_stimulus_groups("tap")
     assert "1 failed" in page.messages.text()
@@ -1533,7 +2346,7 @@ def test_stimulus_tab_places_controls_left_and_groups_in_wide_right_panel(
     assert splitter.widget(0).isAncestorOf(window.stimulus_task_combo)
     assert splitter.widget(0).isAncestorOf(window.view_marks_button)
     assert splitter.widget(0).isAncestorOf(window.add_stimulus_group_button)
-    assert splitter.widget(0).isAncestorOf(window.apply_stimulus_groups_button)
+    assert not hasattr(window, "apply_stimulus_groups_button")
     assert splitter.widget(1) is window.stimulus_rules_panel
     sizes = splitter.sizes()
     assert sizes[1] > sizes[0] * 2
@@ -1541,7 +2354,6 @@ def test_stimulus_tab_places_controls_left_and_groups_in_wide_right_panel(
     assert window.add_stimulus_group_button.isEnabled()
     window.stimulus_task_combo.setCurrentText("(all tasks)")
     assert not window.add_stimulus_group_button.isEnabled()
-    assert not window.apply_stimulus_groups_button.isEnabled()
     window.close()
 
 
