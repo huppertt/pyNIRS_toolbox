@@ -45,6 +45,7 @@ class ChannelROC:
     ROC, sensitivity, and Type-I error always use uncorrected channel p-values,
     never BH q-values. FPR is the fraction of truly null tests rejected, not
     the false-discovery proportion among all discoveries.
+    Equal p-values enter the ROC together, making AUC independent of row order.
 
     The statistics are read from the output of the last pipeline module, so the
     same class handles a first-level GLM (``'stats'``) and a group-level
