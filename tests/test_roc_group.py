@@ -88,6 +88,22 @@ def test_first_level_labels_match_the_simulated_truth(first_level_dataset):
 # ChannelROC condition matching / alignment
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize("truth", [[True, True, False, False], [False, True, False, True]])
+def test_roc_tied_scores_do_not_depend_on_input_order(truth):
+    tp, fp, thresholds = roc.ChannelROC()._roc_values(truth, [.5]*4)
+    np.testing.assert_array_equal(thresholds, [.5])
+    assert np.trapezoid(np.r_[0, tp], np.r_[0, fp]) == .5
+
+
+def test_roc_groups_partial_ties_at_the_same_threshold():
+    tp, fp, thresholds = roc.ChannelROC()._roc_values(
+        [True, False, True, False], [.1, .1, .2, .3],
+    )
+    np.testing.assert_allclose(tp, [.5, 1, 1])
+    np.testing.assert_allclose(fp, [.5, .5, 1])
+    np.testing.assert_allclose(thresholds, [.1, .2, .3])
+
+
 def test_roc_aligns_pvalues_by_label(first_level_dataset):
     dset, truth = first_level_dataset
     stats = dset.dataset[0]["stats"]

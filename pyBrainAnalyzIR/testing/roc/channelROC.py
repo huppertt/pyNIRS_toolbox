@@ -326,7 +326,7 @@ class ChannelROC:
         return fig
 
     def _roc_values(self, truth, pval):
-        """True- and false-positive rates at each p-value threshold (sorted)."""
+        """True- and false-positive rates at each distinct p-value threshold."""
         truth = np.asarray(truth, dtype=float)
         pval = np.asarray(pval, dtype=float)
         valid = ~(np.isnan(truth) | np.isnan(pval))
@@ -337,4 +337,7 @@ class ChannelROC:
         th = pval[order]
         tp = np.cumsum(truth[order]) / max(np.sum(truth), 1)
         fp = np.cumsum(~truth[order]) / max(np.sum(~truth), 1)
-        return tp, fp, th
+        # A threshold includes all tied scores, independent of input row order.
+        ends = (np.flatnonzero(np.r_[th[1:] != th[:-1], True])
+                if len(th) else np.array([], dtype=int))
+        return tp[ends], fp[ends], th[ends]
