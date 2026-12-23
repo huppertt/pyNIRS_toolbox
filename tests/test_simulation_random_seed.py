@@ -51,6 +51,33 @@ def test_ar_noise_and_data_are_reproducible():
     np.testing.assert_array_equal(truth_a.pint.magnitude, truth_b.pint.magnitude)
 
 
+def test_motion_simulator_handles_negative_randomized_spike_amplitude(monkeypatch):
+    import xarray as xr
+
+    class FixedRng:
+        def integers(self, low, high, size):
+            return np.full(size, 300, dtype=int)
+
+        def standard_normal(self, size):
+            if size == 2:
+                return np.array([-5., 0.])
+            return np.ones(size)
+
+        def random(self, size=None):
+            return np.full(size, .5) if size is not None else .5
+
+    monkeypatch.setattr(simdata, "get_rng", lambda seed: FixedRng())
+    time = np.arange(610) / 10
+    data = 100 + np.sin(time[:, None, None]) * np.ones((1, 1, 2))
+    data = xr.DataArray(data, dims=("time", "channel", "wavelength"),
+                        coords={"time": time, "channel": ["c"], "wavelength": [760, 850]})
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        out = simdata.simMotionArtifact(data, spikes_per_minute=1, shifts_per_minute=0)
+    assert np.isfinite(out).all()
+    assert (out > 0).all()
+
+
 @pytest.mark.parametrize("seed", [3, 4, 19, 29])
 def test_task_simulation_ar_order_search_does_not_hit_the_cap(seed, monkeypatch):
     import cedalion.math.ar_model as ar_model

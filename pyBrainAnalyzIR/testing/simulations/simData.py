@@ -480,6 +480,9 @@ def simMotionArtifact(
 ):
     """Add spike-like and step-like movement artifacts to a time series.
 
+    Negative randomized spike amplitudes are clipped to zero before the
+    fractional-power spike waveform is evaluated.
+
     Notebook examples: ``examples/01_SimulatingData.ipynb``,
     ``examples/13_Demonstrating_Data_Properties.ipynb``, and
     ``examples/14_Data_Quality_masking.ipynb``.
@@ -525,7 +528,7 @@ def simMotionArtifact(
         spike_time = np.concatenate((time[t_inds], time[t_inds[-2::-1]])) - t_start
 
         amp = np.abs(spike_amp_Z[i])
-        amp = amp + 0.25 * np.abs(amp) * rng.standard_normal(len(stds))
+        amp = np.maximum(amp + 0.25 * np.abs(amp) * rng.standard_normal(len(stds)), 0)
         amp *= stds
         amp = amp + (2 * rng.random((len(spike_time), len(stds))) - 1) * 0.5 * amp
 
